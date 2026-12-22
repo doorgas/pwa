@@ -6,7 +6,8 @@ import { db } from "@/lib/db";
 import { adminUsers } from "@/lib/schema";
 import { forgetAdminUser, getAdminUser, passwordStamp, type AdminUser } from "@/lib/admin-user";
 import { consumeLoginBudget } from "@/lib/login-budget";
-import { getClientIp, rateLimitByIp } from "@/lib/rate-limit";
+import { LOGIN_ERRORS } from "@/lib/login-errors";
+import { getClientIp, rateLimit, rateLimitByIp } from "@/lib/rate-limit";
 import { ADMIN_SCOPE, ADMIN_SESSION_VERSION, SESSION_COOKIE_NAME, isAdminToken } from "@/lib/session-version";
 
 const FIFTEEN_MINUTES = 15 * 60 * 1000;
@@ -14,6 +15,19 @@ const FIFTEEN_MINUTES = 15 * 60 * 1000;
 // Compared against when the e-mail is unknown, so that response times do not
 // reveal which addresses belong to an admin. Cost 10, like the real hashes.
 const DUMMY_HASH = bcrypt.hashSync("no-such-admin", 10);
+
+/**
+ * The shared attempt counter. If it cannot be used, nobody should be locked out
+ * of the panel for it: count in this instance's memory instead.
+ */
+async function withinBudget(key: string): Promise<boolean> {
+  try {
+    return await consumeLoginBudget(key, 30, FIFTEEN_MINUTES);
+  } catch (error) {
+    console.error("[auth] sign-in counter unavailable, counting in memory:", error);
+    return rateLimit(`admin-login:${key}`, 30, FIFTEEN_MINUTES).ok;
+  }
+}
 
 export const authOptions: NextAuthOptions = {
   secret: process.env.NEXTAUTH_SECRET,
@@ -47,13 +61,21 @@ export const authOptions: NextAuthOptions = {
         const password = typeof credentials?.password === "string" ? credentials.password : "";
         if (!email || !password || email.length > 255 || password.length > 200) return null;
 
-        try {
-          // Per client first (cheap, in memory), then across all instances.
-          if (!rateLimitByIp({ headers: req?.headers }, "admin-login", 20, FIFTEEN_MINUTES).ok) return null;
-          const ip = getClientIp({ headers: req?.headers });
-          if (ip !== "unknown" && !(await consumeLoginBudget(`ip:${ip}`, 30, FIFTEEN_MINUTES))) return null;
-          if (!(await consumeLoginBudget(`email:${email.toLowerCase()}`, 30, FIFTEEN_MINUTES))) return null;
+        // The limits are checked before the account is looked up, so telling the
+        // visitor about them does not reveal which addresses belong to an admin.
+        // Per client first (cheap, in memory), then across all instances.
+        if (!rateLimitByIp({ headers: req?.headers }, "admin-login", 20, FIFTEEN_MINUTES).ok) {
+          throw new Error(LOGIN_ERRORS.tooManyAttempts);
+        }
+        const ip = getClientIp({ headers: req?.headers });
+        if (
+          (ip !== "unknown" && !(await withinBudget(`ip:${ip}`))) ||
+          !(await withinBudget(`email:${email.toLowerCase()}`))
+        ) {
+          throw new Error(LOGIN_ERRORS.tooManyAttempts);
+        }
 
+        try {
           const [admin] = await db.select().from(adminUsers).where(eq(adminUsers.email, email)).limit(1);
           const isValid = await bcrypt.compare(password, admin?.password || DUMMY_HASH);
           if (!admin || !isValid) return null;
@@ -68,8 +90,9 @@ export const authOptions: NextAuthOptions = {
             passwordStamp: passwordStamp(admin.password),
           };
         } catch (error) {
+          // Not the visitor's fault: do not claim that the password is wrong.
           console.error("[auth] sign-in failed:", error);
-          return null;
+          throw new Error(LOGIN_ERRORS.unavailable);
         }
       },
     }),
