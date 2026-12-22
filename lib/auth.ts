@@ -1,13 +1,21 @@
-import { NextAuthOptions } from "next-auth";
+import type { NextAuthOptions } from "next-auth";
 import CredentialsProvider from "next-auth/providers/credentials";
-import { DrizzleAdapter } from "@auth/drizzle-adapter";
-import { db } from "@/lib/db";
-import { adminUsers } from "@/lib/schema";
 import bcrypt from "bcrypt";
 import { eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { adminUsers } from "@/lib/schema";
+import { forgetAdminUser, getAdminUser, passwordStamp, type AdminUser } from "@/lib/admin-user";
+import { consumeLoginBudget } from "@/lib/login-budget";
+import { getClientIp, rateLimitByIp } from "@/lib/rate-limit";
+import { ADMIN_SCOPE, ADMIN_SESSION_VERSION, SESSION_COOKIE_NAME, isAdminToken } from "@/lib/session-version";
+
+const FIFTEEN_MINUTES = 15 * 60 * 1000;
+
+// Compared against when the e-mail is unknown, so that response times do not
+// reveal which addresses belong to an admin. Cost 10, like the real hashes.
+const DUMMY_HASH = bcrypt.hashSync("no-such-admin", 10);
 
 export const authOptions: NextAuthOptions = {
-  adapter: DrizzleAdapter(db),
   secret: process.env.NEXTAUTH_SECRET,
   session: {
     strategy: "jwt",
@@ -15,17 +23,13 @@ export const authOptions: NextAuthOptions = {
   },
   cookies: {
     sessionToken: {
-      name: process.env.NODE_ENV === 'production' 
-        ? '__Secure-next-auth.session-token' 
-        : 'next-auth.session-token',
+      name: SESSION_COOKIE_NAME,
       options: {
         httpOnly: true,
-        sameSite: 'lax',
-        path: '/',
-        secure: process.env.NODE_ENV === 'production',
-        // Don't set domain for Vercel - let it auto-detect
-        domain: undefined
-      }
+        sameSite: "lax",
+        path: "/",
+        secure: process.env.NODE_ENV === "production",
+      },
     },
   },
   pages: {
@@ -38,38 +42,33 @@ export const authOptions: NextAuthOptions = {
         email: { label: "Email", type: "email" },
         password: { label: "Password", type: "password" },
       },
-      async authorize(credentials) {
-        if (!credentials?.email || !credentials?.password) {
-          console.log("Missing credentials");
-          return null;
-        }
+      async authorize(credentials, req) {
+        const email = typeof credentials?.email === "string" ? credentials.email.trim() : "";
+        const password = typeof credentials?.password === "string" ? credentials.password : "";
+        if (!email || !password || email.length > 255 || password.length > 200) return null;
 
         try {
-          const [user_cred] = await db
-            .select()
-            .from(adminUsers)
-            .where(eq(adminUsers.email, credentials.email))
-            .limit(1);
+          // Per client first (cheap, in memory), then across all instances.
+          if (!rateLimitByIp({ headers: req?.headers }, "admin-login", 20, FIFTEEN_MINUTES).ok) return null;
+          const ip = getClientIp({ headers: req?.headers });
+          if (ip !== "unknown" && !(await consumeLoginBudget(`ip:${ip}`, 30, FIFTEEN_MINUTES))) return null;
+          if (!(await consumeLoginBudget(`email:${email.toLowerCase()}`, 30, FIFTEEN_MINUTES))) return null;
 
-          if (!user_cred) {
-            console.log("User not found:", credentials.email);
-            return null;
-          }
+          const [admin] = await db.select().from(adminUsers).where(eq(adminUsers.email, email)).limit(1);
+          const isValid = await bcrypt.compare(password, admin?.password || DUMMY_HASH);
+          if (!admin || !isValid) return null;
 
-          const isValid = await bcrypt.compare(credentials.password, user_cred.password ?? "");
-          if (!isValid) {
-            console.log("Invalid password for user:", credentials.email);
-            return null;
-          }
+          // A cached copy may still hold the previous password and would end the new session at once.
+          forgetAdminUser(admin.id);
 
-          console.log("User authenticated successfully:", credentials.email);
           return {
-            id: user_cred.id,
-            name: user_cred.name,
-            email: user_cred.email,
+            id: admin.id,
+            name: admin.name,
+            email: admin.email,
+            passwordStamp: passwordStamp(admin.password),
           };
         } catch (error) {
-          console.error("Auth error:", error);
+          console.error("[auth] sign-in failed:", error);
           return null;
         }
       },
@@ -79,70 +78,58 @@ export const authOptions: NextAuthOptions = {
     async jwt({ token, user }) {
       if (user) {
         token.id = user.id;
-        console.log("JWT callback - setting token.id:", user.id);
+        token.scope = ADMIN_SCOPE;
+        token.sv = ADMIN_SESSION_VERSION;
+        token.pw = user.passwordStamp;
+        return token;
       }
+
+      // Throwing makes NextAuth drop the session cookie.
+      if (!isAdminToken(token)) throw new Error("Not an admin session.");
+
+      let admin: AdminUser | null;
+      try {
+        admin = await getAdminUser(token.id);
+      } catch (error) {
+        // Database unreachable: keep the cookie. requireAdmin() still refuses the request.
+        console.error("[auth] could not re-check the admin:", error);
+        return token;
+      }
+      // Deleted admins, and everyone signed in with an old password, lose access.
+      if (!admin || admin.passwordStamp !== token.pw) throw new Error("Admin session is no longer valid.");
+
+      token.email = admin.email;
+      token.name = admin.name;
       return token;
     },
     async session({ session, token }) {
       if (session.user && token.id) {
-        (session.user as any).id = token.id;
-        console.log("Session callback - setting session.user.id:", token.id);
+        session.user.id = token.id;
+        session.user.email = token.email ?? null;
+        session.user.name = token.name ?? null;
       }
       return session;
     },
     async redirect({ url, baseUrl }) {
-      console.log("Redirect callback:", { url, baseUrl });
-      
-      // Handle callback URLs from login redirects
-      if (url.includes('callbackUrl=')) {
-        const urlObj = new URL(url);
-        const callbackUrl = urlObj.searchParams.get('callbackUrl');
-        if (callbackUrl && callbackUrl.startsWith('/') && !callbackUrl.startsWith('//')) {
-          return `${baseUrl}${callbackUrl}`;
-        }
-      }
-      
-      // Always redirect to main page (/) after login - which handles redirect logic
-      if (url === "/login" || url === `${baseUrl}/login`) {
-        return `${baseUrl}/`;
-      }
-      
-      // If coming from base URL, go to main page
-      if (url === baseUrl) {
-        return `${baseUrl}/`;
-      }
-      
-      // Handle relative URLs
-      if (url.startsWith("/")) {
-        return `${baseUrl}${url}`;
-      }
-      
-      // Handle absolute URLs that match the base domain
+      // Only ever redirect within this site.
       try {
-        if (new URL(url).origin === baseUrl) {
-          return url;
-        }
-      } catch (e) {
-        // Invalid URL, fallback to homepage
-        console.warn("Invalid URL in redirect callback:", url);
+        const target = new URL(url, baseUrl);
+        if (target.origin !== new URL(baseUrl).origin || target.pathname === "/login") return `${baseUrl}/`;
+        return target.toString();
+      } catch {
+        return `${baseUrl}/`;
       }
-      
-      // Default: redirect to main page (homepage handles further routing)
-      return `${baseUrl}/`;
     },
   },
-  debug: process.env.NODE_ENV === "development",
   logger: {
     error(code, metadata) {
+      // An expired or revoked session is an everyday event, not an error.
+      if (code === "JWT_SESSION_ERROR") return;
       console.error("NextAuth Error:", code, metadata);
     },
     warn(code) {
       console.warn("NextAuth Warning:", code);
     },
-    debug(code, metadata) {
-      if (process.env.NODE_ENV === "development") {
-        console.log("NextAuth Debug:", code, metadata);
-      }
-    },
+    debug() {},
   },
-}; 
+};

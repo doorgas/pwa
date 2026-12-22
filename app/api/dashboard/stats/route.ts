@@ -1,9 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
 import { user, products, categories, orders, adminUsers, orderItems } from '@/lib/schema';
 import { count, and, gte, lte, sum, sql } from 'drizzle-orm';
 
 export async function GET(request: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { searchParams } = new URL(request.url);
     const startDate = searchParams.get('startDate');

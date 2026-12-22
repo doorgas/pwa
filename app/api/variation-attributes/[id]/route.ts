@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
+import { readJsonObject, routeError } from '@/lib/api-utils';
+import { pickColumns } from '@/lib/pick-columns';
 import { variationAttributes, variationAttributeValues } from '@/lib/schema';
 import { eq } from 'drizzle-orm';
 
@@ -7,6 +10,9 @@ export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
     const { searchParams } = new URL(req.url);
@@ -55,16 +61,16 @@ export async function PUT(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
-    const data = await req.json();
-
-    // Remove values from data if present, as they should be handled separately
-    const { values, ...attributeData } = data;
+    const data = pickColumns(variationAttributes, await readJsonObject(req), ['name', 'slug', 'description', 'type', 'sortOrder', 'isActive']);
 
     await db
       .update(variationAttributes)
-      .set(attributeData)
+      .set({ ...data, updatedAt: new Date() })
       .where(eq(variationAttributes.id, id));
 
     const updatedAttribute = await db.query.variationAttributes.findFirst({
@@ -76,12 +82,8 @@ export async function PUT(
     }
 
     return NextResponse.json(updatedAttribute);
-  } catch (error: any) {
-    console.error(error);
-    if (error.code === 'ER_DUP_ENTRY') {
-      return NextResponse.json({ error: 'Attribute name or slug already exists' }, { status: 409 });
-    }
-    return NextResponse.json({ error: 'Failed to update variation attribute' }, { status: 500 });
+  } catch (error) {
+    return routeError('variation-attributes', error, 'Failed to update variation attribute', 'Attribute name or slug already exists');
   }
 }
 
@@ -89,6 +91,9 @@ export async function DELETE(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
     

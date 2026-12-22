@@ -1,19 +1,29 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
+import { serverError } from '@/lib/api-utils';
+import { isDuplicateKeyError } from '@/lib/db-errors';
 import { products } from '@/lib/schema';
 import { v4 as uuidv4 } from 'uuid';
 
 export async function POST(req: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const formData = await req.formData();
-    const file = formData.get('file') as File;
+    const file = formData.get('file');
     
-    if (!file) {
+    if (!(file instanceof File)) {
       return NextResponse.json({ error: 'No file provided' }, { status: 400 });
     }
 
+    if (file.size > 5 * 1024 * 1024) {
+      return NextResponse.json({ error: 'File too large. Maximum size is 5 MB.' }, { status: 400 });
+    }
+
     // Validate file type
-    if (!file.name.endsWith('.csv')) {
+    if (!file.name.toLowerCase().endsWith('.csv')) {
       return NextResponse.json({ error: 'Please upload a CSV file' }, { status: 400 });
     }
 
@@ -23,6 +33,10 @@ export async function POST(req: NextRequest) {
     
     if (lines.length < 2) {
       return NextResponse.json({ error: 'CSV file must contain header and at least one data row' }, { status: 400 });
+    }
+
+    if (lines.length > 5001) {
+      return NextResponse.json({ error: 'Too many rows. Upload at most 5000 products at a time.' }, { status: 400 });
     }
 
     // Parse CSV header
@@ -164,11 +178,14 @@ export async function POST(req: NextRequest) {
           sku: newProduct.sku
         });
 
-      } catch (error: any) {
+      } catch (error) {
+        console.error(`[products/bulk-upload] row ${i + 1}:`, error);
         results.failed++;
         results.errors.push({
           row: i + 1,
-          message: error.message || 'Unknown error occurred',
+          message: isDuplicateKeyError(error)
+            ? 'A product with this slug or SKU already exists'
+            : 'The product could not be saved. Check the values in this row.',
           product: null
         });
       }
@@ -176,10 +193,7 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json(results);
 
-  } catch (error: any) {
-    console.error('Bulk upload error:', error);
-    return NextResponse.json({ 
-      error: 'Failed to process bulk upload: ' + error.message 
-    }, { status: 500 });
+  } catch (error) {
+    return serverError('products/bulk-upload', error, 'Failed to process bulk upload');
   }
 } 

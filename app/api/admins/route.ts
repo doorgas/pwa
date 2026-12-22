@@ -1,11 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
+import { InputError, asId, readJsonObject, routeError } from '@/lib/api-utils';
+import { adminEmail, adminName, adminPassword } from '@/lib/admin-input';
 import { adminUsers, adminRoles } from '@/lib/schema';
 import bcrypt from 'bcrypt';
 import { v4 as uuidv4 } from 'uuid';
 import { eq } from 'drizzle-orm';
 
 export async function GET() {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const admins = await db
       .select({
@@ -41,40 +47,31 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
-  try {
-    const { email, password, name, roleId } = await req.json();
-    
-    // Get the role information
-    const [roleData] = await db
-      .select()
-      .from(adminRoles)
-      .where(eq(adminRoles.id, roleId))
-      .limit(1);
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
 
-    if (!roleData) {
-      return NextResponse.json({ error: 'Invalid role ID' }, { status: 400 });
-    }
-    
-    // Hash the password
-    const hashedPassword = await bcrypt.hash(password, 10);
-    
+  try {
+    const body = await readJsonObject(req);
+    const email = adminEmail(body.email);
+    const name = adminName(body.name);
+    const password = adminPassword(body.password);
+    const roleId = asId(body.roleId);
+    if (!roleId) throw new InputError('Invalid role ID');
+
+    const [roleData] = await db.select().from(adminRoles).where(eq(adminRoles.id, roleId)).limit(1);
+    if (!roleData) throw new InputError('Invalid role ID');
+
     const newAdmin = {
       id: uuidv4(),
       email,
-      password: hashedPassword,
       name,
       roleId,
       role: roleData.name, // Set the role name
     };
+    await db.insert(adminUsers).values({ ...newAdmin, password: await bcrypt.hash(password, 10) });
 
-    await db.insert(adminUsers).values(newAdmin);
-
-    // Return admin without password
-    const { password: _, ...adminWithoutPassword } = newAdmin;
-
-    return NextResponse.json(adminWithoutPassword, { status: 201 });
+    return NextResponse.json(newAdmin, { status: 201 });
   } catch (error) {
-    console.error('Error creating admin:', error);
-    return NextResponse.json({ error: 'Failed to create admin' }, { status: 500 });
+    return routeError('admins', error, 'Failed to create admin', 'An admin with this email already exists');
   }
-} 
+}

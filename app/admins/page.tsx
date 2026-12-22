@@ -26,7 +26,12 @@ export default function AdminsList() {
   const handleDelete = async (id: string) => {
     if (confirm('Are you sure you want to delete this admin user?')) {
       try {
-        await fetch(`/api/admins/${id}`, { method: 'DELETE' });
+        const res = await fetch(`/api/admins/${id}`, { method: 'DELETE' });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          alert(data.error || 'Failed to delete');
+          return;
+        }
         setAdmins(admins.filter((admin: any) => admin.admin.id !== id));
       } catch (error) {
         console.error('Error deleting admin user:', error);

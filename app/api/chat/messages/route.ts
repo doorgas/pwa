@@ -1,44 +1,36 @@
+import { randomUUID } from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
-import { getServerSession } from 'next-auth';
-import { authOptions } from '@/lib/auth';
+import { and, asc, desc, eq, gt } from 'drizzle-orm';
 import { db } from '@/lib/db';
-import { chatMessages, chatConversations, user } from '@/lib/schema';
-import { eq, and, desc, gt } from 'drizzle-orm';
-import { v4 as uuidv4 } from 'uuid';
+import { requireAdmin } from '@/lib/api-auth';
+import { InputError, asId, asString, badRequest, clampInt, readJsonObject, routeError, serverError } from '@/lib/api-utils';
+import { chatConversations, chatMessages, user } from '@/lib/schema';
+
+const SUPPORT = { senderName: 'Support Team', senderEmail: 'support@company.com' };
 
 export async function GET(request: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
+  const { searchParams } = new URL(request.url);
+  const conversationId = asId(searchParams.get('conversationId'));
+  const afterMessageId = asId(searchParams.get('afterMessageId'));
+  const limit = clampInt(searchParams.get('limit'), 50, 1, 200);
+  if (!conversationId) return badRequest('conversationId is required');
+
   try {
-    const session = await getServerSession(authOptions);
-    if (!session?.user?.id) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
-
-    const { searchParams } = new URL(request.url);
-    const conversationId = searchParams.get('conversationId');
-    const afterMessageId = searchParams.get('afterMessageId');
-    const limit = parseInt(searchParams.get('limit') || '50');
-
-    if (!conversationId) {
-      return NextResponse.json({ error: 'conversationId is required' }, { status: 400 });
-    }
-
-    let whereCondition = eq(chatMessages.conversationId, conversationId);
-    
+    let after: Date | null = null;
     if (afterMessageId) {
-      const afterMessage = await db.select({ createdAt: chatMessages.createdAt })
+      const [message] = await db
+        .select({ createdAt: chatMessages.createdAt })
         .from(chatMessages)
-        .where(eq(chatMessages.id, afterMessageId))
+        .where(and(eq(chatMessages.id, afterMessageId), eq(chatMessages.conversationId, conversationId)))
         .limit(1);
-      
-      const afterTimestamp = afterMessage[0]?.createdAt || new Date();
-      
-      whereCondition = and(
-        eq(chatMessages.conversationId, conversationId),
-        gt(chatMessages.createdAt, afterTimestamp)
-      )!;
+      after = message?.createdAt ?? new Date();
     }
 
-    const rawMessages = await db
+    // Polling continues after the last known message; opening a conversation shows the newest ones.
+    const rows = await db
       .select({
         id: chatMessages.id,
         conversationId: chatMessages.conversationId,
@@ -53,85 +45,56 @@ export async function GET(request: NextRequest) {
       })
       .from(chatMessages)
       .leftJoin(user, eq(chatMessages.senderId, user.id))
-      .where(whereCondition)
-      .orderBy(chatMessages.createdAt)
+      .where(and(eq(chatMessages.conversationId, conversationId), after ? gt(chatMessages.createdAt, after) : undefined))
+      .orderBy(after ? asc(chatMessages.createdAt) : desc(chatMessages.createdAt))
       .limit(limit);
+    if (!after) rows.reverse();
 
-    // Handle different sender kinds
-    const messages = rawMessages.map(msg => ({
-      ...msg,
-      senderName: msg.senderKind === 'support_bot' ? 'Support Team' : (msg.senderName || 'Unknown'),
-      senderEmail: msg.senderKind === 'support_bot' ? 'support@company.com' : (msg.senderEmail || ''),
-    }));
-
-    return NextResponse.json({ messages });
+    return NextResponse.json({
+      messages: rows.map((row) => ({
+        ...row,
+        ...(row.senderKind === 'support_bot'
+          ? SUPPORT
+          : { senderName: row.senderName || 'Unknown', senderEmail: row.senderEmail || '' }),
+      })),
+    });
   } catch (error) {
-    console.error('Error fetching messages:', error);
-    return NextResponse.json(
-      { error: 'Internal server error' },
-      { status: 500 }
-    );
+    return serverError('chat/messages', error);
   }
 }
 
 export async function POST(request: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
-    const session = await getServerSession(authOptions);
-    if (!session?.user?.id) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
+    const body = await readJsonObject(request);
+    const conversationId = asId(body.conversationId);
+    const message = asString(body.message, 5000);
+    if (!conversationId || !message) throw new InputError('conversationId and a message of at most 5000 characters are required');
 
-    const { conversationId, message, messageType = 'text' } = await request.json();
-
-    if (!conversationId || !message) {
-      return NextResponse.json(
-        { error: 'conversationId and message are required' },
-        { status: 400 }
-      );
-    }
-
-    const messageId = uuidv4();
+    const now = new Date();
     const newMessage = {
-      id: messageId,
+      id: randomUUID(),
       conversationId,
       senderId: null,
       senderKind: 'support_bot',
-      message: message.trim(),
-      messageType,
+      message,
+      messageType: 'text',
       isRead: false,
-      createdAt: new Date(),
+      createdAt: now,
     };
+    await db.transaction(async (tx) => {
+      const [result] = await tx
+        .update(chatConversations)
+        .set({ lastMessageAt: now, updatedAt: now })
+        .where(eq(chatConversations.id, conversationId));
+      if (result.affectedRows === 0) throw new InputError('Conversation not found', 404);
+      await tx.insert(chatMessages).values(newMessage);
+    });
 
-    await db.insert(chatMessages).values(newMessage);
-
-    await db
-      .update(chatConversations)
-      .set({ 
-        lastMessageAt: new Date(),
-        updatedAt: new Date()
-      })
-      .where(eq(chatConversations.id, conversationId));
-
-    // Return the message with admin user info
-    const messageWithSender = {
-      id: messageId,
-      conversationId,
-      senderId: null,
-      senderKind: 'support_bot',
-      message: message.trim(),
-      messageType,
-      isRead: false,
-      createdAt: new Date(),
-      senderName: 'Support Team',
-      senderEmail: 'support@company.com',
-    };
-
-    return NextResponse.json({ message: messageWithSender });
+    return NextResponse.json({ message: { ...newMessage, ...SUPPORT } });
   } catch (error) {
-    console.error('Error creating message:', error);
-    return NextResponse.json(
-      { error: 'Internal server error' },
-      { status: 500 }
-    );
+    return routeError('chat/messages', error, 'Internal server error');
   }
 }

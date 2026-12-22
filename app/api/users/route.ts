@@ -1,15 +1,22 @@
 import { NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
+import { InputError, readJsonObject, routeError } from '@/lib/api-utils';
+import { assertContactIsFree, placeholderEmail, readContact } from '@/lib/customer-contact';
+import { safeUserColumns } from '@/lib/user-columns';
 import { user, userLoyaltyPoints } from '@/lib/schema';
 import { v4 as uuidv4 } from 'uuid';
 import { ne, or, isNull, eq } from 'drizzle-orm';
 
 export async function GET() {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     // Only fetch users that are not drivers (customer type or null for existing users)
     const allUsers = await db
       .select({
-        user: user,
+        user: safeUserColumns,
         loyaltyPoints: userLoyaltyPoints
       })
       .from(user)
@@ -47,49 +54,21 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
-    const { name, phone, email, notes } = await request.json();
-    
-    // Validation: name is required
-    if (!name?.trim()) {
-      return NextResponse.json({ error: 'Name is required' }, { status: 400 });
-    }
-    
-    // Validation: either email or phone is required
-    if (!email?.trim() && !phone?.trim()) {
-      return NextResponse.json({ error: 'Either email or phone is required' }, { status: 400 });
-    }
-    
-    // Validate email format if provided
-    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      return NextResponse.json({ error: 'Invalid email format' }, { status: 400 });
-    }
-    
-    // Check for existing users by email or phone
-    if (email) {
-      const existingUserByEmail = await db.query.user.findFirst({
-        where: eq(user.email, email)
-      });
-      if (existingUserByEmail) {
-        return NextResponse.json({ error: 'User with this email already exists' }, { status: 400 });
-      }
-    }
-    
-    if (phone) {
-      const existingUserByPhone = await db.query.user.findFirst({
-        where: eq(user.phone, phone)
-      });
-      if (existingUserByPhone) {
-        return NextResponse.json({ error: 'User with this phone number already exists' }, { status: 400 });
-      }
-    }
-    
+    const contact = readContact(await readJsonObject(request));
+    if (!contact.name) throw new InputError('Name is required');
+    if (!contact.email && !contact.phone) throw new InputError('Either email or phone is required');
+    await assertContactIsFree(contact);
+
     const newUser = {
       id: uuidv4(),
-      name: name.trim(),
-      phone: phone?.trim() || null,
-      email: email?.trim() || null,
-      note: notes?.trim() || null,
+      name: contact.name,
+      phone: contact.phone || null,
+      email: contact.email || placeholderEmail(contact.phone!),
+      note: contact.note || null,
       userType: 'customer', // Set as customer by default
       status: 'pending', // Set default status
       createdAt: new Date(),
@@ -100,7 +79,6 @@ export async function POST(request: Request) {
     
     return NextResponse.json(newUser, { status: 201 });
   } catch (error) {
-    console.error('Error creating user:', error);
-    return NextResponse.json({ error: 'Failed to create user' }, { status: 500 });
+    return routeError('users', error, 'Failed to create user', 'User with this email already exists');
   }
 } 

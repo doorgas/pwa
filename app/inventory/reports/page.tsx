@@ -321,7 +321,7 @@ export default function InventoryReports() {
           <div className="space-y-3">
             {topProducts.slice(0, 8).map((item: any, index) => {
               const isWeightBased = isWeightBasedProduct(item.product?.stockManagementType || 'quantity');
-              let stockDisplay = '';
+              let stockDisplay: React.ReactNode = null;
               
               if (isWeightBased) {
                 const totalWeight = parseFloat(item.inventory.weightQuantity || '0');
@@ -329,18 +329,18 @@ export default function InventoryReports() {
                 const priceDisplay = item.product?.baseWeightUnit === 'kg' 
                   ? `${(pricePerGram).toFixed(2)}/kg`
                   : `${(pricePerGram * 1000).toFixed(2)}/kg`;
-                stockDisplay = `${formatWeightAuto(totalWeight).formattedString} × <CurrencySymbol />${priceDisplay}`;
+                stockDisplay = <>{formatWeightAuto(totalWeight).formattedString} × <CurrencySymbol />{priceDisplay}</>;
               } else {
                 const quantity = item.inventory.quantity || 0;
                 const price = parseFloat(item.product?.price || '0');
-                stockDisplay = `${quantity} units × <CurrencySymbol />${price.toFixed(2)}`;
+                stockDisplay = <>{quantity} units × <CurrencySymbol />{price.toFixed(2)}</>;
               }
               
               return (
                 <div key={index} className="flex justify-between items-center">
                   <div className="flex-1">
                     <div className="font-medium text-sm">{item.product?.name || 'N/A'}</div>
-                    <div className="text-xs text-gray-500" dangerouslySetInnerHTML={{ __html: stockDisplay }} />
+                    <div className="text-xs text-gray-500">{stockDisplay}</div>
                     {isWeightBased && (
                       <div className="text-xs text-blue-500">⚖️ Weight-based</div>
                     )}

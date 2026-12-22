@@ -1,21 +1,18 @@
 import { NextResponse } from 'next/server';
+import { count, eq } from 'drizzle-orm';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
+import { serverError } from '@/lib/api-utils';
 import { orders } from '@/lib/schema';
-import { eq } from 'drizzle-orm';
 
 export async function GET() {
-  try {
-    // Count pending orders
-    const pendingOrders = await db
-      .select({ count: orders.id })
-      .from(orders)
-      .where(eq(orders.status, 'pending'));
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
 
-    return NextResponse.json({ 
-      pendingCount: pendingOrders.length 
-    });
+  try {
+    const [row] = await db.select({ pendingCount: count() }).from(orders).where(eq(orders.status, 'pending'));
+    return NextResponse.json({ pendingCount: row.pendingCount });
   } catch (error) {
-    console.error('Error fetching orders count:', error);
-    return NextResponse.json({ error: 'Failed to fetch orders count' }, { status: 500 });
+    return serverError('orders/count', error, 'Failed to fetch orders count');
   }
-} 
+}

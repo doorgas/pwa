@@ -1,9 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
+import { toCsv } from '@/lib/csv';
+import { safeUserColumns } from '@/lib/user-columns';
 import { orders, orderItems, products, productVariants, user } from '@/lib/schema';
 import { eq, and, gte, lte, desc, sql, count, sum } from 'drizzle-orm';
 
 export async function GET(req: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { searchParams } = new URL(req.url);
     const startDate = searchParams.get('startDate');
@@ -55,7 +61,7 @@ export async function GET(req: NextRequest) {
     const ordersWithDetails = await db
       .select({
         order: orders,
-        user: user
+        user: safeUserColumns
       })
       .from(orders)
       .leftJoin(user, eq(orders.userId, user.id))
@@ -143,17 +149,11 @@ export async function GET(req: NextRequest) {
         'Currency': row.order.currency
       }));
 
-      const csvHeaders = Object.keys(csvData[0] || {});
-      const csvContent = [
-        csvHeaders.join(','),
-        ...csvData.map(row => 
-          csvHeaders.map(header => `"${row[header as keyof typeof row] || ''}"`).join(',')
-        )
-      ].join('\n');
+      const csvContent = toCsv(csvData);
 
       return new NextResponse(csvContent, {
         headers: {
-          'Content-Type': 'text/csv',
+          'Content-Type': 'text/csv; charset=utf-8',
           'Content-Disposition': `attachment; filename="sales-report-${new Date().toISOString().split('T')[0]}.csv"`
         }
       });

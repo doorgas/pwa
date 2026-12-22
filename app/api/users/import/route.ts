@@ -1,8 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
+import { chunk } from '@/lib/api-utils';
+import { isValidEmail, placeholderEmail } from '@/lib/customer-contact';
 import { user } from '@/lib/schema';
+import { inArray } from 'drizzle-orm';
 import { v4 as uuidv4 } from 'uuid';
 import * as XLSX from 'xlsx';
+
+const MAX_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_ROWS = 5000;
 
 interface ImportResult {
   total: number;
@@ -43,12 +50,6 @@ function parseCSV(csvText: string): string[][] {
   return result;
 }
 
-// Helper function to validate email
-function isValidEmail(email: string): boolean {
-  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  return emailRegex.test(email);
-}
-
 // Helper function to parse date
 function parseDate(dateStr: string): Date | null {
   if (!dateStr) return new Date();
@@ -76,30 +77,44 @@ function parseDate(dateStr: string): Date | null {
 }
 
 export async function POST(req: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const formData = await req.formData();
-    const file = formData.get('file') as File;
+    const file = formData.get('file');
+    const fileName = file instanceof File ? file.name.toLowerCase() : '';
     
-    if (!file) {
+    if (!(file instanceof File)) {
       return NextResponse.json({ error: 'No file provided' }, { status: 400 });
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      return NextResponse.json({ error: 'File too large. Maximum size is 5 MB.' }, { status: 400 });
     }
     
     let rows: string[][];
     
     // Parse file based on type
-    if (file.name.endsWith('.csv')) {
+    if (fileName.endsWith('.csv')) {
       const fileContent = await file.text();
       rows = parseCSV(fileContent);
-    } else if (file.name.endsWith('.xlsx') || file.name.endsWith('.xls')) {
+    } else if (fileName.endsWith('.xlsx') || fileName.endsWith('.xls')) {
       // Parse Excel file
       const arrayBuffer = await file.arrayBuffer();
-      const workbook = XLSX.read(arrayBuffer);
+      const workbook = XLSX.read(arrayBuffer, {
+        sheetRows: MAX_ROWS + 2, // header, the allowed rows and one more to notice an over-long file
+        dense: true,
+        cellFormula: false,
+        cellHTML: false,
+        bookVBA: false,
+      });
       const sheetName = workbook.SheetNames[0];
       const worksheet = workbook.Sheets[sheetName];
       
       // Convert to array of arrays
-      const jsonData = XLSX.utils.sheet_to_json(worksheet, { header: 1 }) as string[][];
-      rows = jsonData;
+      const jsonData = XLSX.utils.sheet_to_json<unknown[]>(worksheet, { header: 1, blankrows: false });
+      // Cells can be numbers (phone numbers usually are) or empty
+      rows = jsonData.map((row) => Array.from(row, (cell) => (cell === null || cell === undefined ? '' : String(cell))));
     } else {
       return NextResponse.json({ 
         error: 'Unsupported file format. Please use CSV, XLS, or XLSX files.' 
@@ -108,6 +123,9 @@ export async function POST(req: NextRequest) {
     
     if (rows.length === 0) {
       return NextResponse.json({ error: 'File is empty' }, { status: 400 });
+    }
+    if (rows.length - 1 > MAX_ROWS) {
+      return NextResponse.json({ error: `Too many rows. Import at most ${MAX_ROWS} customers at a time.` }, { status: 400 });
     }
     
     // Get headers (first row)
@@ -132,7 +150,7 @@ export async function POST(req: NextRequest) {
     const phoneIndex = headers.indexOf('phone');
     const emailIndex = headers.indexOf('email');
     const notesIndex = headers.indexOf('notes');
-    const dateCreatedIndex = headers.indexOf('date created') || headers.indexOf('datecreated');
+    const dateCreatedIndex = headers.findIndex((header) => header === 'date created' || header === 'datecreated');
     
     const result: ImportResult = {
       total: dataRows.length,
@@ -140,84 +158,88 @@ export async function POST(req: NextRequest) {
       errors: []
     };
     
-    // Process each row
-    for (let i = 0; i < dataRows.length; i++) {
-      const row = dataRows[i];
+    // Collect the valid rows first, so that existing customers can be looked up in one go
+    const candidates: { rowNum: number; email: string; phone: string; values: typeof user.$inferInsert }[] = [];
+    dataRows.forEach((row, i) => {
       const rowNum = i + 2; // +2 because we skipped header and arrays are 0-indexed
-      
-      try {
-        // Extract data
-        const name = row[nameIndex]?.trim();
-        const phone = row[phoneIndex]?.trim();
-        const email = row[emailIndex]?.trim();
-        const notes = notesIndex >= 0 ? row[notesIndex]?.trim() : '';
-        const dateCreatedStr = dateCreatedIndex >= 0 ? row[dateCreatedIndex]?.trim() : '';
-        
-        // Validate required fields
-        if (!name) {
-          result.errors.push(`Row ${rowNum}: Name is required`);
-          continue;
-        }
-        
-        // Either email or phone must be provided
-        if (!email && !phone) {
-          result.errors.push(`Row ${rowNum}: Either email or phone is required`);
-          continue;
-        }
-        
-        // Validate email format if provided
-        if (email && !isValidEmail(email)) {
-          result.errors.push(`Row ${rowNum}: Invalid email format`);
-          continue;
-        }
-        
-        // Check if user already exists (by email or phone)
-        let existingUser = null;
-        
-        if (email) {
-          existingUser = await db.query.user.findFirst({
-            where: (users, { eq }) => eq(users.email, email)
-          });
-          
-          if (existingUser) {
-            result.errors.push(`Row ${rowNum}: User with email ${email} already exists`);
-            continue;
-          }
-        }
-        
-        if (phone) {
-          existingUser = await db.query.user.findFirst({
-            where: (users, { eq }) => eq(users.phone, phone)
-          });
-          
-          if (existingUser) {
-            result.errors.push(`Row ${rowNum}: User with phone ${phone} already exists`);
-            continue;
-          }
-        }
-        
-        // Parse date
-        const createdAt = parseDate(dateCreatedStr);
-        
-        // Create user
-        const newUser = {
+      const cell = (index: number) => (index >= 0 ? (row[index] ?? '').trim() : '');
+      const name = cell(nameIndex);
+      const phone = cell(phoneIndex);
+      const email = cell(emailIndex);
+      const notes = cell(notesIndex);
+
+      let problem = '';
+      if (!name) problem = 'Name is required';
+      else if (!email && !phone) problem = 'Either email or phone is required';
+      else if (email && !isValidEmail(email)) problem = 'Invalid email format';
+      else if (name.length > 255 || email.length > 255 || phone.length > 20 || notes.length > 10_000) problem = 'A value is too long';
+      if (problem) {
+        result.errors.push(`Row ${rowNum}: ${problem}`);
+        return;
+      }
+
+      candidates.push({
+        rowNum,
+        email: email.toLowerCase(),
+        phone,
+        values: {
           id: uuidv4(),
-          name: name,
-          email: email || null,
+          name,
+          email: email || placeholderEmail(phone),
           phone: phone || null,
-          notes: notes || null,
-          userType: 'customer' as const,
-          status: 'pending' as const,
-          createdAt: createdAt,
+          note: notes || null,
+          userType: 'customer',
+          status: 'pending',
+          createdAt: parseDate(cell(dateCreatedIndex)),
           updatedAt: new Date(),
-        };
-        
-        await db.insert(user).values(newUser);
-        result.success++;
-        
-      } catch (error) {
-        console.error(`Error processing row ${rowNum}:`, error);
-        result.errors.push(`Row ${rowNum}: Failed to import user - ${error instanceof Error ? error.message : 'Unknown error'}`);
+        },
+      });
+    });
+
+    const takenEmails = new Set<string>();
+    const takenPhones = new Set<string>();
+    for (const part of chunk(candidates, 500)) {
+      const emails = part.flatMap((candidate) => candidate.email || []);
+      const phones = part.flatMap((candidate) => candidate.phone || []);
+      const [byEmail, byPhone] = await Promise.all([
+        emails.length ? db.select({ email: user.email }).from(user).where(inArray(user.email, emails)) : [],
+        phones.length ? db.select({ phone: user.phone }).from(user).where(inArray(user.phone, phones)) : [],
+      ]);
+      byEmail.forEach((row) => takenEmails.add((row.email ?? '').toLowerCase()));
+      byPhone.forEach((row) => takenPhones.add(row.phone ?? ''));
+    }
+
+    const accepted = candidates.filter(({ rowNum, email, phone }) => {
+      if (email && takenEmails.has(email)) {
+        result.errors.push(`Row ${rowNum}: User with email ${email} already exists`);
+        return false;
+      }
+      if (phone && takenPhones.has(phone)) {
+        result.errors.push(`Row ${rowNum}: User with phone ${phone} already exists`);
+        return false;
+      }
+      // Later rows of the same file must not repeat this customer
+      if (email) takenEmails.add(email);
+      if (phone) takenPhones.add(phone);
+      return true;
+    });
+
+    for (const part of chunk(accepted, 200)) {
+      try {
+        await db.insert(user).values(part.map((candidate) => candidate.values));
+        result.success += part.length;
+      } catch (batchError) {
+        // One bad row fails the whole batch: insert these one by one to find it
+        console.error('[users/import] batch failed, retrying row by row:', batchError);
+        for (const { rowNum, values } of part) {
+          try {
+            await db.insert(user).values(values);
+            result.success++;
+          } catch (error) {
+            console.error(`[users/import] row ${rowNum}:`, error);
+            result.errors.push(`Row ${rowNum}: Failed to import user`);
+          }
+        }
       }
     }
     

@@ -40,10 +40,19 @@ export interface OrderProfitSummary {
   totalItems: number;
 }
 
+/** Number of items per order; build it once instead of searching all items for every item. */
+export const countItemsPerOrder = (items: OrderItemData[]): Map<string, number> => {
+  const counts = new Map<string, number>();
+  for (const { orderId } of items) {
+    if (orderId) counts.set(orderId, (counts.get(orderId) ?? 0) + 1);
+  }
+  return counts;
+};
+
 /**
  * Calculate profit for a single order item
  */
-export const calculateItemProfit = (item: OrderItemData, orderItems?: OrderItemData[]): ProfitData => {
+export const calculateItemProfit = (item: OrderItemData, itemsPerOrder?: Map<string, number>): ProfitData => {
   const revenue = item.totalPrice || (item.price * item.quantity);
   let cost = 0;
 
@@ -62,9 +71,8 @@ export const calculateItemProfit = (item: OrderItemData, orderItems?: OrderItemD
   // Driver gets $20 per delivery order, distributed across all items in the order
   // Shipping orders don't have driver costs but may have other shipping costs
   let driverPayment = 0;
-  if (item.orderType === 'delivery' && item.hasAssignedDriver && orderItems && item.orderId) {
-    const orderItemsForThisOrder = orderItems.filter(orderItem => orderItem.orderId === item.orderId);
-    const totalOrderItems = orderItemsForThisOrder.length;
+  if (item.orderType === 'delivery' && item.hasAssignedDriver && itemsPerOrder && item.orderId) {
+    const totalOrderItems = itemsPerOrder.get(item.orderId) ?? 0;
     if (totalOrderItems > 0) {
       driverPayment = 20 / totalOrderItems; // Distribute $20 across all items in the order
     }
@@ -97,8 +105,9 @@ export const calculateOrderProfitSummary = (items: OrderItemData[]): OrderProfit
   let profitableItems = 0;
   let lossItems = 0;
 
+  const itemCounts = countItemsPerOrder(items);
   items.forEach(item => {
-    const itemProfit = calculateItemProfit(item, items);
+    const itemProfit = calculateItemProfit(item, itemCounts);
     totalRevenue += itemProfit.revenue;
     totalCost += itemProfit.cost;
     totalDriverPayments += itemProfit.driverPayment;
@@ -175,8 +184,9 @@ export const getProfitMarginTier = (margin: number) => {
  * Export data for CSV/PDF reports
  */
 export const formatProfitDataForExport = (items: OrderItemData[]) => {
+  const itemCounts = countItemsPerOrder(items);
   return items.map(item => {
-    const profit = calculateItemProfit(item, items);
+    const profit = calculateItemProfit(item, itemCounts);
     return {
       'Product Name': item.productName,
       'Variant': item.variantTitle || 'N/A',

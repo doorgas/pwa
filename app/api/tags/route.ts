@@ -1,3 +1,4 @@
+import { requireAdmin } from '@/lib/api-auth';
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '../../../lib/db';
 import { tags, tagGroups } from '../../../lib/schema';
@@ -6,6 +7,9 @@ import { nanoid } from 'nanoid';
 
 // GET /api/tags - Get all tags with optional filtering by group
 export async function GET(request: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { searchParams } = new URL(request.url);
     const groupId = searchParams.get('groupId');
@@ -44,6 +48,9 @@ export async function GET(request: NextRequest) {
 
 // POST /api/tags - Create a new tag
 export async function POST(request: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const body = await request.json();
     const {

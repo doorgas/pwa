@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
+import { InputError, routeError } from '@/lib/api-utils';
 import { settings } from '@/lib/schema';
 import { eq } from 'drizzle-orm';
 import { v4 as uuidv4 } from 'uuid';
@@ -20,6 +22,9 @@ const DEFAULT_TAX_SETTING: TaxSetting = {
 };
 
 export async function GET() {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     // Get both VAT and Service tax settings
     const taxSettings = await db
@@ -89,25 +94,28 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { vatTax, serviceTax } = await req.json();
 
     // Validate input
     const validateTaxSetting = (tax: any, name: string) => {
       if (!tax || typeof tax !== 'object') {
-        throw new Error(`${name} must be an object`);
+        throw new InputError(`${name} must be an object`);
       }
       if (typeof tax.enabled !== 'boolean') {
-        throw new Error(`${name}.enabled must be a boolean`);
+        throw new InputError(`${name}.enabled must be a boolean`);
       }
       if (!['percentage', 'fixed'].includes(tax.type)) {
-        throw new Error(`${name}.type must be 'percentage' or 'fixed'`);
+        throw new InputError(`${name}.type must be 'percentage' or 'fixed'`);
       }
       if (typeof tax.value !== 'number' || tax.value < 0) {
-        throw new Error(`${name}.value must be a non-negative number`);
+        throw new InputError(`${name}.value must be a non-negative number`);
       }
       if (tax.type === 'percentage' && tax.value > 100) {
-        throw new Error(`${name}.value cannot exceed 100% for percentage type`);
+        throw new InputError(`${name}.value cannot exceed 100% for percentage type`);
       }
     };
 
@@ -180,9 +188,6 @@ export async function POST(req: NextRequest) {
       serviceTax
     });
   } catch (error) {
-    console.error('Error updating tax settings:', error);
-    return NextResponse.json({ 
-      error: error instanceof Error ? error.message : 'Failed to update tax settings' 
-    }, { status: 400 });
+    return routeError('settings/tax-settings', error, 'Failed to update tax settings');
   }
 } 

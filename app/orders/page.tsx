@@ -214,10 +214,19 @@ export default function OrdersList() {
   };
 
   const handleDeleteAll = async () => {
-    if (confirm('Are you sure you want to delete ALL orders? This action cannot be undone and will also delete all related data including order items, stock movements, and loyalty points history.')) {
+    const answer = prompt('This deletes ALL orders. It cannot be undone and also deletes their order items, stock movements and loyalty points history.\n\nType DELETE ALL ORDERS to continue.');
+    if (answer !== null && answer.trim() !== 'DELETE ALL ORDERS') {
+      alert('Nothing was deleted: the text did not match.');
+      return;
+    }
+    if (answer !== null) {
       try {
         setLoading(true);
-        const res = await fetch('/api/orders/delete-all', { method: 'DELETE' });
+        const res = await fetch('/api/orders/delete-all', {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ confirm: 'DELETE ALL ORDERS' }),
+        });
         if (res.ok) {
           setOrders([]);
           setFilteredOrders([]);

@@ -1,10 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
+import { toCsv } from '@/lib/csv';
 import { orders, orderItems, products, productVariants } from '@/lib/schema';
 import { eq, and, gte, lte, desc, isNotNull } from 'drizzle-orm';
-import { calculateItemProfit, calculateOrderProfitSummary, formatProfitDataForExport, OrderItemData } from '@/utils/profitUtils';
+import { calculateItemProfit, calculateOrderProfitSummary, countItemsPerOrder, formatProfitDataForExport, OrderItemData } from '@/utils/profitUtils';
 
 export async function GET(req: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { searchParams } = new URL(req.url);
     const startDate = searchParams.get('startDate');
@@ -93,7 +98,9 @@ export async function GET(req: NextRequest) {
 
     // Group by orders first to get unique orders
     const orderGroups = new Map();
-    ordersWithItems.forEach(row => {
+    const itemCounts = countItemsPerOrder(orderItemsData);
+    // orderItemsData has one entry per row, in the same order
+    ordersWithItems.forEach((row, index) => {
       const orderId = row.order.id;
       if (!orderGroups.has(orderId)) {
         orderGroups.set(orderId, {
@@ -103,13 +110,11 @@ export async function GET(req: NextRequest) {
       }
       
       const orderData = orderGroups.get(orderId);
-      const itemData = orderItemsData.find(item => item.id === row.item.id);
-      if (itemData) {
-        orderData.items.push({
-          ...itemData,
-          profit: calculateItemProfit(itemData, orderItemsData)
-        });
-      }
+      const itemData = orderItemsData[index];
+      orderData.items.push({
+        ...itemData,
+        profit: calculateItemProfit(itemData, itemCounts)
+      });
     });
 
     const ordersWithProfits = Array.from(orderGroups.values()).map(orderGroup => {
@@ -178,17 +183,11 @@ export async function GET(req: NextRequest) {
     // Handle export requests
     if (export_format === 'csv') {
       const csvData = formatProfitDataForExport(orderItemsData);
-      const csvHeaders = Object.keys(csvData[0] || {});
-      const csvContent = [
-        csvHeaders.join(','),
-        ...csvData.map(row => 
-          csvHeaders.map(header => `"${row[header as keyof typeof row] || ''}"`).join(',')
-        )
-      ].join('\n');
+      const csvContent = toCsv(csvData);
 
       return new NextResponse(csvContent, {
         headers: {
-          'Content-Type': 'text/csv',
+          'Content-Type': 'text/csv; charset=utf-8',
           'Content-Disposition': `attachment; filename="profit-report-${new Date().toISOString().split('T')[0]}.csv"`
         }
       });
