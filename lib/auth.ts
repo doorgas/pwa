@@ -6,6 +6,7 @@ import { db } from "@/lib/db";
 import { adminUsers } from "@/lib/schema";
 import { forgetAdminUser, getAdminUser, passwordStamp, type AdminUser } from "@/lib/admin-user";
 import { consumeLoginBudget } from "@/lib/login-budget";
+import { describeDbProblem } from "@/lib/db-problem";
 import { LOGIN_ERRORS } from "@/lib/login-errors";
 import { getClientIp, rateLimit, rateLimitByIp } from "@/lib/rate-limit";
 import { ADMIN_SCOPE, ADMIN_SESSION_VERSION, SESSION_COOKIE_NAME, isAdminToken } from "@/lib/session-version";
@@ -92,7 +93,7 @@ export const authOptions: NextAuthOptions = {
         } catch (error) {
           // Not the visitor's fault: do not claim that the password is wrong.
           console.error("[auth] sign-in failed:", error);
-          throw new Error(LOGIN_ERRORS.unavailable);
+          throw new Error(describeDbProblem(error));
         }
       },
     }),
