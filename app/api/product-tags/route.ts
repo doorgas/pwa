@@ -1,3 +1,4 @@
+import { requireAdmin } from '@/lib/api-auth';
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '../../../lib/db';
 import { productTags, products, tags, tagGroups } from '../../../lib/schema';
@@ -6,6 +7,9 @@ import { nanoid } from 'nanoid';
 
 // GET /api/product-tags - Get product tags with optional filtering
 export async function GET(request: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { searchParams } = new URL(request.url);
     const productId = searchParams.get('productId');
@@ -60,6 +64,9 @@ export async function GET(request: NextRequest) {
 
 // POST /api/product-tags - Create/assign tags to a product
 export async function POST(request: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const body = await request.json();
     const { productId, tagAssignments } = body;
@@ -143,6 +150,9 @@ export async function POST(request: NextRequest) {
 
 // DELETE /api/product-tags - Remove all tags from a product
 export async function DELETE(request: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { searchParams } = new URL(request.url);
     const productId = searchParams.get('productId');

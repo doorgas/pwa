@@ -1,102 +1,52 @@
-import { getToken } from "next-auth/jwt";
-import { NextResponse } from "next/server";
-import type { NextRequest } from "next/server";
+import { NextResponse, type NextRequest } from 'next/server';
+import { getToken } from 'next-auth/jwt';
+import { SESSION_COOKIE_NAME, isAdminToken } from '@/lib/session-version';
+
+/**
+ * Route gate: everything except the sign-in page and NextAuth's own endpoints
+ * needs an admin session. Paths are denied by default, so a new route is
+ * protected without being listed here.
+ *
+ * This is the first line of defence only. Every API route handler also calls
+ * requireAdmin() (lib/api-auth.ts), which re-checks the account in the database.
+ */
+async function hasAdminSession(request: NextRequest): Promise<boolean> {
+  const secret = process.env.NEXTAUTH_SECRET;
+  if (!secret) return false;
+  try {
+    return isAdminToken(await getToken({ req: request, secret, cookieName: SESSION_COOKIE_NAME }));
+  } catch {
+    // A malformed cookie is simply not a session.
+    return false;
+  }
+}
 
 export async function middleware(request: NextRequest) {
-  // Get the pathname
-  const pathname = request.nextUrl.pathname;
+  // Normalise so `/API/...` or a trailing slash cannot dodge the rules below.
+  const pathname = request.nextUrl.pathname.replace(/\/+$/, '') || '/';
+  const lowerPath = pathname.toLowerCase();
 
-  // Skip middleware for API routes, static files, and NextAuth routes
-  if (
-    pathname.startsWith('/api/auth') ||
-    pathname.startsWith('/api/test') ||
-    pathname.startsWith('/api/debug') ||
-    pathname.startsWith('/api/loyalty') ||
-    pathname.startsWith('/api/upload') ||  // Skip authentication for upload API
-    pathname.startsWith('/_next') ||
-    pathname.startsWith('/favicon.ico') ||
-    pathname.endsWith('.svg') ||
-    pathname.endsWith('.png') ||
-    pathname.endsWith('.jpg') ||
-    pathname.endsWith('.jpeg') ||
-    pathname.endsWith('.gif') ||
-    pathname.endsWith('.ico')
-  ) {
-    return NextResponse.next();
+  if (lowerPath === '/api' || lowerPath.startsWith('/api/')) {
+    if (pathname.startsWith('/api/auth/') || (await hasAdminSession(request))) return NextResponse.next();
+    return NextResponse.json({ success: false, error: 'Authentication required' }, { status: 401 });
   }
 
-  try {
-    // Get token with proper error handling for Vercel
-    const token = await getToken({ 
-      req: request,
-      secret: process.env.NEXTAUTH_SECRET,
-      // Add cookieName for better compatibility
-      cookieName: process.env.NODE_ENV === 'production' 
-        ? '__Secure-next-auth.session-token' 
-        : 'next-auth.session-token',
-      // Add secure flag for production
-      secureCookie: process.env.NODE_ENV === 'production',
-    });
+  // "/" only decides in the browser whether to go to the dashboard or to the sign-in page;
+  // "/login" and "/logout" must work whatever state the session is in.
+  if (pathname === '/' || pathname === '/login' || pathname === '/logout') return NextResponse.next();
 
-    const isAuthPage = pathname === "/login";
-    const isHomePage = pathname === "/";
-    
-    // Define protected pages (everything except login and home)
-    const isProtectedPage = !isAuthPage && !isHomePage;
+  if (await hasAdminSession(request)) return NextResponse.next();
 
-    // Debug logging (only in development)
-    if (process.env.NODE_ENV === "development") {
-      console.log("Middleware Debug:", {
-        path: pathname,
-        hasToken: !!token,
-        isAuthPage,
-        isProtectedPage,
-        userAgent: request.headers.get('user-agent')?.slice(0, 50),
-      });
-    }
-
-    // If user is authenticated and trying to access login page
-    if (token && isAuthPage) {
-      console.log("Redirecting authenticated user from login to home");
-      return NextResponse.redirect(new URL("/", request.url));
-    }
-
-    // If user is not authenticated and trying to access protected page
-    if (!token && isProtectedPage) {
-      console.log("Redirecting unauthenticated user to login from:", pathname);
-      const loginUrl = new URL("/login", request.url);
-      // Optionally add a return URL parameter
-      if (pathname !== "/") {
-        loginUrl.searchParams.set('callbackUrl', pathname);
-      }
-      return NextResponse.redirect(loginUrl);
-    }
-
-    // Allow the request to continue
-    return NextResponse.next();
-
-  } catch (error) {
-    console.error("Middleware error:", error);
-    
-    // If there's an error getting the token and it's a protected page, redirect to login
-    if (pathname !== "/login" && pathname !== "/") {
-      console.log("Token error, redirecting to login");
-      return NextResponse.redirect(new URL("/login", request.url));
-    }
-    
-    return NextResponse.next();
-  }
+  const loginUrl = new URL('/login', request.url);
+  loginUrl.searchParams.set('callbackUrl', pathname);
+  return NextResponse.redirect(loginUrl);
 }
 
 export const config = {
   matcher: [
-    /*
-     * Match all request paths except for the ones starting with:
-     * - api/auth (NextAuth API routes)
-     * - _next/static (static files)
-     * - _next/image (image optimization files)
-     * - favicon.ico, and other static assets
-     */
-    '/((?!api/auth|_next/static|_next/image|favicon.ico|.*\\..*$).*)',
+    // Every API request, whatever its path looks like.
+    '/api/:path*',
+    // Every page; only Next.js internals and files served from /public are skipped.
+    '/((?!api/|_next/|favicon\\.ico$|robots\\.txt$|assets/|[^/]+\\.(?:svg|png|jpg|jpeg|gif|webp|ico|webmanifest)$).*)',
   ],
 };

@@ -1,56 +1,61 @@
+import { randomUUID } from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
-import { getServerSession } from 'next-auth';
-import { authOptions } from '@/lib/auth';
+import { and, count, desc, eq, inArray, isNull, or } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/mysql-core';
 import { db } from '@/lib/db';
-import { chatConversations, chatMessages, user, orders } from '@/lib/schema';
-import { eq, and, or, desc, ne, count, isNull } from 'drizzle-orm';
-import { v4 as uuidv4 } from 'uuid';
+import { requireAdmin } from '@/lib/api-auth';
+import { InputError, asId, readJsonObject, routeError, serverError } from '@/lib/api-utils';
+import { chatConversations, chatMessages, orders, user } from '@/lib/schema';
 
-export async function GET(request: NextRequest) {
+const MAX_CONVERSATIONS = 200;
+
+export async function GET() {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
-    console.log('GET /api/chat/conversations called from admin');
-    const session = await getServerSession(authOptions);
-    console.log('Admin session:', (session?.user as any)?.id);
-    
-    if (!session?.user || !(session.user as any).id) {
-      console.log('No admin session found, returning 401');
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
-
-    const adminId = (session.user as any).id;
-    console.log('Querying support conversations for admin view');
+    const customer = alias(user, 'customer');
+    const driver = alias(user, 'driver');
     const conversations = await db
       .select({
-        id: chatConversations.id,
-        customerId: chatConversations.customerId,
-        driverId: chatConversations.driverId,
-        orderId: chatConversations.orderId,
-        agoraChannelName: chatConversations.agoraChannelName,
-        isActive: chatConversations.isActive,
-        lastMessageAt: chatConversations.lastMessageAt,
-        createdAt: chatConversations.createdAt,
+        conversation: chatConversations,
+        customer: { id: customer.id, name: customer.name, userType: customer.userType },
+        driver: { id: driver.id, name: driver.name },
+        orderNumber: orders.orderNumber,
       })
       .from(chatConversations)
+      .leftJoin(customer, eq(chatConversations.customerId, customer.id))
+      .leftJoin(driver, eq(chatConversations.driverId, driver.id))
+      .leftJoin(orders, eq(chatConversations.orderId, orders.id))
       .where(
         and(
           eq(chatConversations.isActive, true),
           // Include support conversations (null driverId) and admin conversations
-          or(
-            isNull(chatConversations.driverId),
-            eq(chatConversations.driverId, adminId)
-          )
+          or(isNull(chatConversations.driverId), eq(chatConversations.driverId, auth.admin.id))
         )
       )
-      .orderBy(desc(chatConversations.lastMessageAt));
-    
-    console.log('Found conversations:', conversations.length);
+      .orderBy(desc(chatConversations.lastMessageAt))
+      .limit(MAX_CONVERSATIONS);
 
-    const conversationsWithLastMessage = await Promise.all(
-      conversations.map(async (conversation) => {
-        try {
-          console.log('Processing conversation:', conversation.id);
-          
-          const lastMessage = await db
+    const ids = conversations.map((row) => row.conversation.id);
+    const [unreadRows, lastMessages] = await Promise.all([
+      ids.length > 0
+        ? db
+            .select({ conversationId: chatMessages.conversationId, unread: count() })
+            .from(chatMessages)
+            .where(
+              and(
+                inArray(chatMessages.conversationId, ids),
+                eq(chatMessages.senderKind, 'user'),
+                eq(chatMessages.isRead, false)
+              )
+            )
+            .groupBy(chatMessages.conversationId)
+        : [],
+      // One index lookup per conversation; the pool limits how many run at once.
+      Promise.all(
+        ids.map((id) =>
+          db
             .select({
               id: chatMessages.id,
               message: chatMessages.message,
@@ -59,237 +64,106 @@ export async function GET(request: NextRequest) {
               createdAt: chatMessages.createdAt,
             })
             .from(chatMessages)
-            .where(eq(chatMessages.conversationId, conversation.id))
+            .where(eq(chatMessages.conversationId, id))
             .orderBy(desc(chatMessages.createdAt))
-            .limit(1);
+            .limit(1)
+        )
+      ),
+    ]);
+    const unreadById = new Map(unreadRows.map((row) => [row.conversationId, row.unread]));
 
-          const adminId = (session.user as any).id;
-          const unreadResult = await db
-            .select({
-              count: count(chatMessages.id),
-            })
-            .from(chatMessages)
-            .where(
-              and(
-                eq(chatMessages.conversationId, conversation.id),
-                eq(chatMessages.senderKind, 'user'),
-                eq(chatMessages.isRead, false)
-              )
-            );
-          
-          const unreadCount = unreadResult[0]?.count || 0;
-
-          let customerName = null;
-          let driverName = null;
-          let orderNumber = null;
-          
-          let userType = 'customer';
-          if (conversation.customerId) {
-            try {
-              const customer = await db
-                .select({ name: user.name, userType: user.userType })
-                .from(user)
-                .where(eq(user.id, conversation.customerId))
-                .limit(1);
-              customerName = customer[0]?.name || 'Unknown Customer';
-              userType = customer[0]?.userType || 'customer';
-            } catch (error) {
-              console.error('Error fetching customer:', error);
-              customerName = 'Unknown Customer';
-            }
-          }
-          
-          if (conversation.driverId) {
-            try {
-              const driver = await db
-                .select({ name: user.name })
-                .from(user)
-                .where(eq(user.id, conversation.driverId))
-                .limit(1);
-              driverName = driver[0]?.name || 'Unknown Driver';
-            } catch (error) {
-              console.error('Error fetching driver:', error);
-              driverName = 'Unknown Driver';
-            }
-          } else {
-            // Support conversation with null driverId
-            driverName = 'Support Team';
-          }
-
-          if (conversation.orderId) {
-            try {
-              const order = await db
-                .select({ orderNumber: orders.orderNumber })
-                .from(orders)
-                .where(eq(orders.id, conversation.orderId))
-                .limit(1);
-              orderNumber = order[0]?.orderNumber || null;
-            } catch (error) {
-              console.error('Error fetching order:', error);
-              orderNumber = null;
-            }
-          }
-
-          return {
-            id: conversation.id || '',
-            customerId: conversation.customerId || '',
-            driverId: conversation.driverId || '',
-            orderId: conversation.orderId || null,
-            agoraChannelName: conversation.agoraChannelName || '',
-            isActive: conversation.isActive || false,
-            lastMessageAt: conversation.lastMessageAt || conversation.createdAt,
-            createdAt: conversation.createdAt || new Date().toISOString(),
-            customerName: customerName || 'Unknown Customer',
-            driverName: driverName || 'Unknown Driver',
-            customerEmail: null,
-            driverEmail: null,
-            userType: userType,
-            lastMessage: lastMessage[0] ? {
-              ...lastMessage[0],
-              senderName: lastMessage[0].senderKind === 'support_bot' ? 'Support Team' : 
-                         (userType === 'driver' ? 'Driver' : 'Customer')
-            } : null,
-            unreadCount: unreadCount,
-            orderNumber: orderNumber,
-          };
-        } catch (error) {
-          console.error('Error processing conversation:', conversation.id, error);
-          return {
-            id: conversation.id || '',
-            customerId: conversation.customerId || '',
-            driverId: conversation.driverId || '',
-            orderId: conversation.orderId || null,
-            agoraChannelName: conversation.agoraChannelName || '',
-            isActive: conversation.isActive || false,
-            lastMessageAt: conversation.lastMessageAt || conversation.createdAt,
-            createdAt: conversation.createdAt || new Date().toISOString(),
-            customerName: 'Unknown Customer',
-            driverName: 'Unknown Driver',
-            customerEmail: null,
-            driverEmail: null,
-            userType: 'customer',
-            lastMessage: null,
-            unreadCount: 0,
-            orderNumber: null,
-          };
-        }
-      })
-    );
-
-    console.log('Successfully returning conversations:', conversationsWithLastMessage.length);
-    return NextResponse.json({ conversations: conversationsWithLastMessage });
+    return NextResponse.json({
+      conversations: conversations.map(({ conversation, customer, driver, orderNumber }, index) => {
+        const userType = customer?.userType || 'customer';
+        const [last] = lastMessages[index];
+        return {
+          id: conversation.id,
+          customerId: conversation.customerId || '',
+          driverId: conversation.driverId || '',
+          orderId: conversation.orderId || null,
+          agoraChannelName: conversation.agoraChannelName || '',
+          isActive: conversation.isActive || false,
+          lastMessageAt: conversation.lastMessageAt || conversation.createdAt,
+          createdAt: conversation.createdAt,
+          customerName: customer?.name || 'Unknown Customer',
+          driverName: conversation.driverId ? driver?.name || 'Unknown Driver' : 'Support Team',
+          customerEmail: null,
+          driverEmail: null,
+          userType,
+          lastMessage: last
+            ? {
+                ...last,
+                senderName:
+                  last.senderKind === 'support_bot' ? 'Support Team' : userType === 'driver' ? 'Driver' : 'Customer',
+              }
+            : null,
+          unreadCount: unreadById.get(conversation.id) || 0,
+          orderNumber: orderNumber || null,
+        };
+      }),
+    });
   } catch (error) {
-    console.error('Error fetching conversations:', error);
-    return NextResponse.json(
-      { 
-        error: 'Internal server error', 
-        details: error instanceof Error ? error.message : 'Unknown error'
-      },
-      { status: 500 }
-    );
+    return serverError('chat/conversations', error);
   }
 }
 
 export async function POST(request: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
-    const session = await getServerSession(authOptions);
-    if (!session?.user || !(session.user as any).id) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
+    const body = await readJsonObject(request);
+    const customerId = asId(body.customerId);
+    const orderId = asId(body.orderId);
+    if (!customerId) throw new InputError('customerId is required');
 
-    const { customerId, orderId } = await request.json();
-    const adminUserId = (session.user as any).id;
-
-    if (!customerId) {
-      return NextResponse.json(
-        { error: 'customerId is required' },
-        { status: 400 }
-      );
-    }
-
-    const customerExists = await db
-      .select({ id: user.id })
-      .from(user)
-      .where(eq(user.id, customerId))
-      .limit(1);
-
-    if (customerExists.length === 0) {
-      return NextResponse.json(
-        { error: 'Customer not found' },
-        { status: 404 }
-      );
-    }
-
-    console.log(`Looking for existing conversation for ${orderId ? `order: ${orderId}` : 'general support'}`);
-    
-    let whereCondition;
+    const [customer] = await db.select({ id: user.id }).from(user).where(eq(user.id, customerId)).limit(1);
+    if (!customer) throw new InputError('Customer not found', 404);
     if (orderId) {
-      // Order-specific conversation
-      whereCondition = and(
-        eq(chatConversations.orderId, orderId),
-        eq(chatConversations.isActive, true)
-      );
-    } else {
-      // General support conversation
-      whereCondition = and(
-        isNull(chatConversations.orderId),
-        eq(chatConversations.customerId, customerId),
-        isNull(chatConversations.driverId),
-        eq(chatConversations.isActive, true)
-      );
+      const [order] = await db.select({ id: orders.id }).from(orders).where(eq(orders.id, orderId)).limit(1);
+      if (!order) throw new InputError('Order not found', 404);
     }
-    
-    const existingConversation = await db
+
+    const now = new Date();
+    const [existing] = await db
       .select()
       .from(chatConversations)
-      .where(whereCondition)
+      .where(
+        and(
+          eq(chatConversations.isActive, true),
+          orderId
+            ? eq(chatConversations.orderId, orderId)
+            : and(
+                isNull(chatConversations.orderId),
+                eq(chatConversations.customerId, customerId),
+                isNull(chatConversations.driverId)
+              )
+        )
+      )
       .limit(1);
-
-    if (existingConversation.length > 0) {
-      console.log(`Found existing conversation: ${existingConversation[0].id}`);
-      
+    if (existing) {
       await db
         .update(chatConversations)
-        .set({ 
-          lastMessageAt: new Date(),
-          updatedAt: new Date()
-        })
-        .where(eq(chatConversations.id, existingConversation[0].id));
-      
-      return NextResponse.json({ 
-        conversation: {
-          ...existingConversation[0],
-          lastMessageAt: new Date(),
-          updatedAt: new Date()
-        }
-      });
+        .set({ lastMessageAt: now, updatedAt: now })
+        .where(eq(chatConversations.id, existing.id));
+      return NextResponse.json({ conversation: { ...existing, lastMessageAt: now, updatedAt: now } });
     }
 
-    console.log(`Creating new support conversation ${orderId ? `for order: ${orderId}` : '(general support)'} between customer: ${customerId} and admin: ${adminUserId}`);
-    const conversationId = uuidv4();
-    const agoraChannelName = `support_${conversationId.replace(/-/g, '_')}`;
-
-    const newConversation = {
-      id: conversationId,
-      customerId: customerId,
-      driverId: null, // Use null for support conversations
-      orderId: orderId, // Can be null for general support
-      agoraChannelName,
+    const id = randomUUID();
+    const conversation = {
+      id,
+      customerId,
+      driverId: null, // support conversations have no driver
+      orderId, // null for general support
+      agoraChannelName: `support_${id.replace(/-/g, '_')}`,
       isActive: true,
-      lastMessageAt: new Date(),
-      createdAt: new Date(),
-      updatedAt: new Date(),
+      lastMessageAt: now,
+      createdAt: now,
+      updatedAt: now,
     };
-
-    await db.insert(chatConversations).values(newConversation);
-    console.log(`Successfully created new support conversation: ${conversationId}`);
-
-    return NextResponse.json({ conversation: newConversation });
+    await db.insert(chatConversations).values(conversation);
+    return NextResponse.json({ conversation });
   } catch (error) {
-    console.error('Error creating conversation:', error);
-    return NextResponse.json(
-      { error: 'Internal server error' },
-      { status: 500 }
-    );
+    return routeError('chat/conversations', error, 'Internal server error');
   }
 }

@@ -1,17 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
-import { drivers, user, driverAssignments, orders } from '@/lib/schema';
+import { requireAdmin } from '@/lib/api-auth';
+import { asString, clampInt, readJsonObject, routeError } from '@/lib/api-utils';
+import { getDriverStats } from '@/lib/driver-stats';
+import { pickColumns } from '@/lib/pick-columns';
+import { drivers, user } from '@/lib/schema';
 import { eq, and, like, or, desc, count } from 'drizzle-orm';
 import { v4 as uuidv4 } from 'uuid';
-import bcrypt from 'bcryptjs';
 
 export async function GET(req: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { searchParams } = new URL(req.url);
-    const search = searchParams.get('search') || '';
+    // Match the text literally: % and _ are wildcards in LIKE.
+    const search = (searchParams.get('search') || '').slice(0, 100).replace(/[\\%_]/g, '\\$&');
     const status = searchParams.get('status') || '';
-    const page = parseInt(searchParams.get('page') || '1');
-    const limit = parseInt(searchParams.get('limit') || '10');
+    const page = clampInt(searchParams.get('page'), 1, 1, 100_000);
+    const limit = clampInt(searchParams.get('limit'), 10, 1, 1000);
     const offset = (page - 1) * limit;
 
     // Build where conditions
@@ -23,8 +30,8 @@ export async function GET(req: NextRequest) {
           like(user.name, `%${search}%`),
           like(user.email, `%${search}%`),
           like(user.phone, `%${search}%`),
-          and(drivers.licenseNumber, like(drivers.licenseNumber, `%${search}%`)),
-          and(drivers.vehiclePlateNumber, like(drivers.vehiclePlateNumber, `%${search}%`))
+          like(drivers.licenseNumber, `%${search}%`),
+          like(drivers.vehiclePlateNumber, `%${search}%`)
         )
       );
     }
@@ -63,65 +70,8 @@ export async function GET(req: NextRequest) {
 
     const totalCount = totalCountResult[0]?.count || 0;
 
-    // Get comprehensive statistics for each driver using orders table only
-    const driversWithStats = await Promise.all(
-      driversData.map(async (item) => {
-        // Get total orders assigned to this driver
-        const totalAssignments = await db
-          .select({ count: count() })
-          .from(orders)
-          .where(eq(orders.assignedDriverId, item.driver.id));
-
-        // Get active assignments (in progress)
-        const activeAssignments = await db
-          .select({ count: count() })
-          .from(orders)
-          .where(
-            and(
-              eq(orders.assignedDriverId, item.driver.id),
-              or(
-                eq(orders.deliveryStatus, 'assigned'),
-                eq(orders.deliveryStatus, 'picked_up'),
-                eq(orders.deliveryStatus, 'out_for_delivery')
-              )
-            )
-          );
-
-        // Get completed deliveries
-        const completedDeliveries = await db
-          .select({ count: count() })
-          .from(orders)
-          .where(
-            and(
-              eq(orders.assignedDriverId, item.driver.id),
-              eq(orders.deliveryStatus, 'delivered')
-            )
-          );
-
-        // Get failed deliveries
-        const failedDeliveries = await db
-          .select({ count: count() })
-          .from(orders)
-          .where(
-            and(
-              eq(orders.assignedDriverId, item.driver.id),
-              eq(orders.deliveryStatus, 'failed')
-            )
-          );
-
-        return {
-          ...item,
-          activeAssignments: activeAssignments[0]?.count || 0,
-          totalAssignments: totalAssignments[0]?.count || 0,
-          completedDeliveries: completedDeliveries[0]?.count || 0,
-          failedDeliveries: failedDeliveries[0]?.count || 0,
-          directOrderAssignments: 0, // Simplified: all assignments are in orders table now
-          successRate: totalAssignments[0]?.count > 0 
-            ? Math.round((completedDeliveries[0]?.count || 0) / totalAssignments[0]?.count * 100)
-            : 0
-        };
-      })
-    );
+    const statsOf = await getDriverStats(driversData.map((item) => item.driver.id));
+    const driversWithStats = driversData.map((item) => ({ ...item, ...statsOf(item.driver.id) }));
 
     return NextResponse.json({
       drivers: driversWithStats,
@@ -143,14 +93,16 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
-    const body = await req.json();
+    const body = (await readJsonObject(req)) as Record<string, any>;
     const {
       // User fields
       name,
       email,
       phone,
-      password,
       city,
       address,
       state,
@@ -175,12 +127,14 @@ export async function POST(req: NextRequest) {
     } = body;
 
     // Validate required fields
-    if (!name || !email) {
+    if (!asString(name) || !asString(email)) {
       return NextResponse.json(
         { error: 'Missing required fields' },
         { status: 400 }
       );
     }
+    // Checks the type and length of every value that is about to be stored.
+    pickColumns(user, body, ['name', 'email', 'phone', 'city', 'address', 'state', 'postalCode', 'country']);
 
     // Check if email already exists
     const existingUser = await db
@@ -212,50 +166,49 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // Hash password
-    const hashedPassword = await bcrypt.hash(password, 12);
-
-    // Create user first
     const userId = uuidv4();
-    await db.insert(user).values({
-      id: userId,
-      name,
-      email,
-      phone,
-      city,
-      address,
-      state,
-      postalCode,
-      country,
-      userType: 'driver', // Mark this user as a driver
-      status: 'approved', // Set status to approved for new drivers
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    });
-
-    // Create driver record
     const driverId = uuidv4();
-    await db.insert(drivers).values({
-      id: driverId,
-      userId,
-      licenseNumber: licenseNumber || null,
-      vehicleType: vehicleType || null,
-      vehicleMake: vehicleMake || null,
-      vehicleModel: vehicleModel || null,
-      vehicleYear: vehicleYear || null,
-      vehiclePlateNumber: vehiclePlateNumber || null,
-      vehicleColor: vehicleColor || null,
-      baseLocation: baseLocation || null,
-      baseLatitude: baseLatitude || null,
-      baseLongitude: baseLongitude || null,
-      maxDeliveryRadius: maxDeliveryRadius || 50,
-      emergencyContact: emergencyContact || null,
-      emergencyContactName: emergencyContactName || null,
-      status,
-      isActive: true,
-      dateOfJoining: new Date(),
-      createdAt: new Date(),
-      updatedAt: new Date(),
+    // The account and the driver profile are created together or not at all
+    await db.transaction(async (tx) => {
+      await tx.insert(user).values({
+        id: userId,
+        name,
+        email,
+        phone,
+        city,
+        address,
+        state,
+        postalCode,
+        country,
+        userType: 'driver', // Mark this user as a driver
+        status: 'approved', // Set status to approved for new drivers
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+
+      // Create driver record
+      await tx.insert(drivers).values({
+        id: driverId,
+        userId,
+        licenseNumber: licenseNumber || null,
+        vehicleType: vehicleType || null,
+        vehicleMake: vehicleMake || null,
+        vehicleModel: vehicleModel || null,
+        vehicleYear: vehicleYear || null,
+        vehiclePlateNumber: vehiclePlateNumber || null,
+        vehicleColor: vehicleColor || null,
+        baseLocation: baseLocation || null,
+        baseLatitude: baseLatitude || null,
+        baseLongitude: baseLongitude || null,
+        maxDeliveryRadius: maxDeliveryRadius || 50,
+        emergencyContact: emergencyContact || null,
+        emergencyContactName: emergencyContactName || null,
+        status,
+        isActive: true,
+        dateOfJoining: new Date(),
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
     });
 
     return NextResponse.json(
@@ -264,10 +217,6 @@ export async function POST(req: NextRequest) {
     );
 
   } catch (error) {
-    console.error('Error creating driver:', error);
-    return NextResponse.json(
-      { error: 'Failed to create driver' },
-      { status: 500 }
-    );
+    return routeError('drivers', error, 'Failed to create driver', 'This email or license number already exists');
   }
 }

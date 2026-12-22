@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
+import { readJsonObject, routeError } from '@/lib/api-utils';
+import { pickColumns } from '@/lib/pick-columns';
 import { productVariants } from '@/lib/schema';
 import { eq } from 'drizzle-orm';
 
@@ -7,6 +10,9 @@ export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
     
@@ -29,20 +35,21 @@ export async function PUT(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
-    const updateData = await req.json();
-
-    // Convert numeric fields to strings for decimal storage
-    if (updateData.price !== undefined) updateData.price = updateData.price.toString();
-    if (updateData.comparePrice !== undefined) updateData.comparePrice = updateData.comparePrice ? updateData.comparePrice.toString() : null;
-    if (updateData.costPrice !== undefined) updateData.costPrice = updateData.costPrice ? updateData.costPrice.toString() : null;
-    if (updateData.weight !== undefined) updateData.weight = updateData.weight ? updateData.weight.toString() : null;
+    const updateData = pickColumns(productVariants, await readJsonObject(req), [
+      'title', 'sku', 'price', 'comparePrice', 'costPrice', 'weight', 'image', 'position', 'inventoryQuantity',
+      'inventoryManagement', 'allowBackorder', 'variantOptions', 'isActive', 'outOfStock',
+    ]);
+    if (updateData.sku === '') updateData.sku = null; // the SKU column is unique
 
     // Update the variant
     await db
       .update(productVariants)
-      .set(updateData)
+      .set({ ...updateData, updatedAt: new Date() })
       .where(eq(productVariants.id, id));
 
     // Fetch and return the updated variant
@@ -50,10 +57,13 @@ export async function PUT(
       where: eq(productVariants.id, id),
     });
 
+    if (!updatedVariant) {
+      return NextResponse.json({ error: 'Variant not found' }, { status: 404 });
+    }
+
     return NextResponse.json(updatedVariant);
   } catch (error) {
-    console.error('Error updating variant:', error);
-    return NextResponse.json({ error: 'Failed to update variant' }, { status: 500 });
+    return routeError('product-variants', error, 'Failed to update variant', 'This SKU is already in use');
   }
 }
 
@@ -61,6 +71,9 @@ export async function DELETE(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
     

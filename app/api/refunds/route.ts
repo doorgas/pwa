@@ -1,10 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
+import { InputError, readJsonObject, routeError } from '@/lib/api-utils';
+import { pickColumns } from '@/lib/pick-columns';
 import { refunds, orders, returns } from '@/lib/schema';
 import { v4 as uuidv4 } from 'uuid';
 import { eq } from 'drizzle-orm';
 
 export async function GET() {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const allRefunds = await db
       .select({
@@ -30,7 +36,13 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
+    const body = await readJsonObject(req);
+    pickColumns(refunds, body, ['orderId', 'returnId', 'amount', 'reason', 'method', 'transactionId', 'notes']); // refuses values of the wrong type or length
+    if (!(Number(body.amount) > 0)) throw new InputError('The refund amount must be greater than zero');
     const { 
       orderId, 
       returnId, 
@@ -38,9 +50,8 @@ export async function POST(req: NextRequest) {
       reason, 
       method, 
       transactionId, 
-      processedBy, 
       notes 
-    } = await req.json();
+    } = body as Record<string, any>;
     
     // Validate required fields
     if (!orderId || !amount) {
@@ -56,7 +67,7 @@ export async function POST(req: NextRequest) {
       method: method || 'original_payment',
       transactionId: transactionId || null,
       status: 'pending',
-      processedBy: processedBy || null,
+      processedBy: auth.admin.id,
       notes: notes || null,
     };
     
@@ -64,7 +75,6 @@ export async function POST(req: NextRequest) {
     
     return NextResponse.json(newRefund, { status: 201 });
   } catch (error) {
-    console.error('Error creating refund:', error);
-    return NextResponse.json({ error: 'Failed to create refund' }, { status: 500 });
+    return routeError('refunds', error, 'Failed to create refund');
   }
 } 

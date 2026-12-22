@@ -1,18 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getServerSession } from 'next-auth';
-import { authOptions } from '@/lib/auth';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
+import { asId, readJsonObject } from '@/lib/api-utils';
 import { chatMessages } from '@/lib/schema';
-import { eq, and, ne } from 'drizzle-orm';
+import { eq, and } from 'drizzle-orm';
 
 export async function PUT(request: NextRequest) {
-  try {
-    const session = await getServerSession(authOptions);
-    if (!session?.user?.id) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
 
-    const { conversationId } = await request.json();
+  try {
+    const conversationId = asId((await readJsonObject(request)).conversationId);
 
     if (!conversationId) {
       return NextResponse.json(
@@ -21,8 +19,6 @@ export async function PUT(request: NextRequest) {
       );
     }
 
-    const adminId = session.user.id;
-    
     // Mark all customer messages as read (exclude admin messages)
     await db
       .update(chatMessages)
@@ -30,7 +26,8 @@ export async function PUT(request: NextRequest) {
       .where(
         and(
           eq(chatMessages.conversationId, conversationId),
-          eq(chatMessages.senderKind, 'user')
+          eq(chatMessages.senderKind, 'user'),
+          eq(chatMessages.isRead, false)
         )
       );
 

@@ -28,25 +28,8 @@ export default function LoginPage() {
     setLoading(false);
 
     if (res?.error) {
-      console.log("Login error:", res.error); // 🔍 Add this line for debug
-      try {
-        const parsed = JSON.parse(res.error);
-        switch (parsed.code) {
-          case "MISSING_CREDENTIALS":
-            setErrorMsg("Please enter both email and password.");
-            break;
-          case "USER_NOT_FOUND":
-            setErrorMsg("No user found with this email.");
-            break;
-          case "INVALID_PASSWORD":
-            setErrorMsg("Incorrect password.");
-            break;
-          default:
-            setErrorMsg("Something went wrong.");
-        }
-      } catch {
-        setErrorMsg("An unexpected error occurred.");
-      }
+      // The server gives the same answer for an unknown e-mail, a wrong password and too many attempts.
+      setErrorMsg("Incorrect email or password. After several failed attempts, wait 15 minutes and try again.");
     } else if (res?.ok) {
       router.push("/");
     }

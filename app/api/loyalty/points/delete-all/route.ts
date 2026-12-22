@@ -1,9 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
 import { userLoyaltyPoints, loyaltyPointsHistory } from '@/lib/schema';
 import { eq } from 'drizzle-orm';
 
 export async function DELETE(req: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { searchParams } = new URL(req.url);
     const userId = searchParams.get('userId');
@@ -15,11 +19,11 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    // Delete all loyalty points history for the user
-    await db.delete(loyaltyPointsHistory).where(eq(loyaltyPointsHistory.userId, userId));
-    
-    // Reset user loyalty points to zero
-    await db.delete(userLoyaltyPoints).where(eq(userLoyaltyPoints.userId, userId));
+    // History and balance go together
+    await db.transaction(async (tx) => {
+      await tx.delete(userLoyaltyPoints).where(eq(userLoyaltyPoints.userId, userId));
+      await tx.delete(loyaltyPointsHistory).where(eq(loyaltyPointsHistory.userId, userId));
+    });
 
     return NextResponse.json({ 
       success: true, 

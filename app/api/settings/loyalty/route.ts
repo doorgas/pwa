@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
 import { settings } from '@/lib/schema';
 import { eq, and } from 'drizzle-orm';
 import { v4 as uuidv4 } from 'uuid';
@@ -49,6 +50,9 @@ const DEFAULT_LOYALTY_SETTINGS = {
 };
 
 export async function GET() {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     // Get all loyalty-related settings
     const loyaltySettings = await db
@@ -110,8 +114,7 @@ export async function GET() {
     return NextResponse.json(
       { 
         success: false, 
-        error: 'Failed to fetch loyalty settings',
-        details: error instanceof Error ? error.message : 'Unknown error'
+        error: 'Failed to fetch loyalty settings'
       },
       { status: 500 }
     );
@@ -119,6 +122,9 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const body = await req.json();
     const { settings: newSettings } = body;
@@ -139,17 +145,19 @@ export async function POST(req: NextRequest) {
         continue; // Skip invalid settings
       }
 
-      const { value, type, description } = settingData as any;
+      const { value } = (settingData ?? {}) as { value?: unknown };
+      // Type and description belong to the setting, not to the request
+      const { type, description } = DEFAULT_LOYALTY_SETTINGS[key as keyof typeof DEFAULT_LOYALTY_SETTINGS];
       
       // Validate value based on type
-      let processedValue = value;
-      switch (type) {
+      let processedValue: string;
+      switch (type as string) {
         case 'boolean':
           processedValue = Boolean(value).toString();
           break;
         case 'number':
-          const numValue = parseFloat(value);
-          if (isNaN(numValue)) {
+          const numValue = Number.parseFloat(String(value));
+          if (!Number.isFinite(numValue) || numValue < 0) {
             return NextResponse.json(
               { success: false, error: `Invalid number value for ${key}` },
               { status: 400 }
@@ -157,21 +165,8 @@ export async function POST(req: NextRequest) {
           }
           processedValue = numValue.toString();
           break;
-        case 'string':
-          processedValue = String(value);
-          break;
-        case 'json':
-          try {
-            processedValue = JSON.stringify(value);
-          } catch (e) {
-            return NextResponse.json(
-              { success: false, error: `Invalid JSON value for ${key}` },
-              { status: 400 }
-            );
-          }
-          break;
         default:
-          processedValue = String(value);
+          processedValue = String(value ?? '').slice(0, 1000);
       }
 
       // Check if setting exists
@@ -188,7 +183,7 @@ export async function POST(req: NextRequest) {
             .set({
               value: processedValue,
               type,
-              description: description || DEFAULT_LOYALTY_SETTINGS[key as keyof typeof DEFAULT_LOYALTY_SETTINGS]?.description,
+              description,
               updatedAt: new Date()
             })
             .where(eq(settings.key, key))
@@ -201,7 +196,7 @@ export async function POST(req: NextRequest) {
             key,
             value: processedValue,
             type,
-            description: description || DEFAULT_LOYALTY_SETTINGS[key as keyof typeof DEFAULT_LOYALTY_SETTINGS]?.description,
+            description,
             isActive: true
           })
         );
@@ -221,8 +216,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(
       { 
         success: false, 
-        error: 'Failed to update loyalty settings',
-        details: error instanceof Error ? error.message : 'Unknown error'
+        error: 'Failed to update loyalty settings'
       },
       { status: 500 }
     );

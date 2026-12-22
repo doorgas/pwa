@@ -402,7 +402,6 @@ export default function AddOrder() {
         body: JSON.stringify({
           orderId,
           driverId: orderData.assignmentType === 'manual' ? orderData.assignedDriverId : null,
-          assignedBy: 'admin', // This should be the current admin user ID
           assignmentType: orderData.assignmentType,
           priority: 'normal'
         }),
@@ -784,30 +783,7 @@ export default function AddOrder() {
         }
       }
 
-      // Redeem loyalty points if any were used
-      if (orderData.pointsToRedeem > 0 && orderData.customerId) {
-        try {
-          const pointsResponse = await fetch('/api/loyalty/points', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              action: 'redeem_points',
-              userId: orderData.customerId,
-              orderId: orderId,
-              pointsToRedeem: orderData.pointsToRedeem,
-              discountAmount: orderData.pointsDiscountAmount,
-              description: `Redeemed at checkout for order #${orderResponse.orderNumber || orderId}`
-            })
-          });
-          
-          if (!pointsResponse.ok) {
-            console.warn('Order created but points redemption failed:', await pointsResponse.text());
-          }
-        } catch (pointsError) {
-          console.warn('Order created but points redemption failed:', pointsError);
-          // Don't fail the order creation if points redemption fails
-        }
-      }
+      // Loyalty points are redeemed by the server together with the order.
 
       router.push('/orders');
     } catch (err: any) {

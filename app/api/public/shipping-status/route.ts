@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
 import { settings } from '@/lib/schema';
 import { eq } from 'drizzle-orm';
 
@@ -7,6 +8,9 @@ const SHIPPING_ENABLED_KEY = 'shipping_enabled';
 const SHIPPING_MESSAGE_KEY = 'shipping_message';
 
 export async function GET() {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     // Get shipping settings
     const shippingSettings = await db

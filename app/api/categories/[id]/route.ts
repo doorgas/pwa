@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
+import { readJsonObject, routeError } from '@/lib/api-utils';
+import { pickColumns } from '@/lib/pick-columns';
 import { categories } from '@/lib/schema';
 import { eq } from 'drizzle-orm';
 
@@ -7,6 +10,9 @@ export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
     const category = await db.query.categories.findFirst({
@@ -28,13 +34,16 @@ export async function PUT(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
-    const data = await req.json();
+    const data = pickColumns(categories, await readJsonObject(req), ['name', 'slug', 'description', 'image', 'icon', 'iconName', 'isFeatured', 'parentId', 'sortOrder', 'isActive']);
 
     await db
       .update(categories)
-      .set(data)
+      .set({ ...data, updatedAt: new Date() })
       .where(eq(categories.id, id));
 
     const updatedCategory = await db.query.categories.findFirst({
@@ -47,8 +56,7 @@ export async function PUT(
 
     return NextResponse.json(updatedCategory);
   } catch (error) {
-    console.error(error);
-    return NextResponse.json({ error: 'Failed to update category' }, { status: 500 });
+    return routeError('categories', error, 'Failed to update category', 'This name or slug is already in use');
   }
 }
 
@@ -56,6 +64,9 @@ export async function DELETE(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
     

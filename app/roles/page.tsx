@@ -26,7 +26,12 @@ export default function RolesList() {
   const handleDelete = async (id: string) => {
     if (confirm('Are you sure you want to delete this role?')) {
       try {
-        await fetch(`/api/roles/${id}`, { method: 'DELETE' });
+        const res = await fetch(`/api/roles/${id}`, { method: 'DELETE' });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          alert(data.error || 'Failed to delete');
+          return;
+        }
         setRoles(roles.filter((role: any) => role.id !== id));
       } catch (error) {
         console.error('Error deleting role:', error);

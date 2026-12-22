@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
+import { asEnum, asId, asOptionalText, clampInt, readJsonObject } from '@/lib/api-utils';
 import { 
   drivers, 
   user, 
@@ -7,7 +9,7 @@ import {
   driverAssignmentHistory, 
   orders 
 } from '@/lib/schema';
-import { eq, and, or, desc, sql } from 'drizzle-orm';
+import { eq, and, count, desc } from 'drizzle-orm';
 import { v4 as uuidv4 } from 'uuid';
 
 // Haversine formula to calculate distance between two coordinates
@@ -54,20 +56,21 @@ async function geocodeAddress(address: string): Promise<{ lat: number; lng: numb
 }
 
 export async function POST(req: NextRequest) {
-  try {
-    const body = await req.json();
-    const { 
-      orderId, 
-      driverId, 
-      assignedBy, 
-      assignmentType = 'manual',
-      priority = 'normal',
-      deliveryNotes 
-    } = body;
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
 
-    if (!orderId || !assignedBy) {
+  try {
+    const body = await readJsonObject(req);
+    const orderId = asId(body.orderId);
+    const driverId = asId(body.driverId);
+    const assignmentType = body.assignmentType === 'automatic' ? 'automatic' : 'manual';
+    const priority = asEnum(body.priority, ['low', 'normal', 'high', 'urgent']) ?? 'normal';
+    const deliveryNotes = asOptionalText(body.deliveryNotes, 5000) || null;
+    const assignedBy = auth.admin.id;
+
+    if (!orderId) {
       return NextResponse.json(
-        { error: 'Order ID and assigned by are required' },
+        { error: 'Order ID is required' },
         { status: 400 }
       );
     }
@@ -199,76 +202,80 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Check if order is already assigned to an active driver
-    const existingAssignment = await db
-      .select()
-      .from(driverAssignments)
-      .where(
-        and(
-          eq(driverAssignments.orderId, orderId),
-          eq(driverAssignments.isActive, true)
-        )
-      )
-      .limit(1);
-
-    let previousDriverId = null;
-    if (existingAssignment.length > 0) {
-      // Deactivate existing assignment
-      previousDriverId = existingAssignment[0].driverId;
-      await db
-        .update(driverAssignments)
-        .set({ isActive: false, updatedAt: new Date() })
-        .where(eq(driverAssignments.id, existingAssignment[0].id));
-    }
-
-    // Create new assignment
     const assignmentId = uuidv4();
-    await db.insert(driverAssignments).values({
-      id: assignmentId,
-      orderId,
-      driverId: selectedDriverId,
-      assignedBy,
-      assignmentType,
-      priority,
-      deliveryStatus: 'assigned',
-      deliveryNotes,
-      estimatedDistance: assignmentType === 'automatic' && nearestDriver ? nearestDriver.distance : null,
-      isActive: true,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    });
+    const assignedDriverId = selectedDriverId;
+    await db.transaction(async (tx) => {
+      // Check if order is already assigned to an active driver
+      const existingAssignment = await tx
+        .select()
+        .from(driverAssignments)
+        .where(
+          and(
+            eq(driverAssignments.orderId, orderId),
+            eq(driverAssignments.isActive, true)
+          )
+        )
+        .limit(1)
+        .for('update');
 
-    // Update order with assigned driver
-    await db
-      .update(orders)
-      .set({
-        assignedDriverId: selectedDriverId,
+      let previousDriverId = null;
+      if (existingAssignment.length > 0) {
+        // Deactivate existing assignment
+        previousDriverId = existingAssignment[0].driverId;
+        await tx
+          .update(driverAssignments)
+          .set({ isActive: false, updatedAt: new Date() })
+          .where(eq(driverAssignments.id, existingAssignment[0].id));
+      }
+
+      // Create new assignment
+      await tx.insert(driverAssignments).values({
+        id: assignmentId,
+        orderId,
+        driverId: assignedDriverId,
+        assignedBy,
+        assignmentType,
+        priority,
         deliveryStatus: 'assigned',
-        updatedAt: new Date()
-      })
-      .where(eq(orders.id, orderId));
+        deliveryNotes,
+        estimatedDistance: nearestDriver ? nearestDriver.distance.toFixed(2) : null,
+        isActive: true,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
 
-    // Update driver status to busy
-    await db
-      .update(drivers)
-      .set({
-        status: 'busy',
-        updatedAt: new Date()
-      })
-      .where(eq(drivers.id, selectedDriverId));
+      // Update order with assigned driver
+      await tx
+        .update(orders)
+        .set({
+          assignedDriverId: assignedDriverId,
+          deliveryStatus: 'assigned',
+          updatedAt: new Date()
+        })
+        .where(eq(orders.id, orderId));
 
-    // Create assignment history record
-    const historyId = uuidv4();
-    await db.insert(driverAssignmentHistory).values({
-      id: historyId,
-      orderId,
-      assignmentId,
-      previousDriverId,
-      newDriverId: selectedDriverId,
-      changeType: previousDriverId ? 'reassigned' : 'assigned',
-      changeReason: previousDriverId ? 'Driver reassignment' : 'Initial assignment',
-      changedBy: assignedBy,
-      createdAt: new Date(),
+      // Update driver status to busy
+      await tx
+        .update(drivers)
+        .set({
+          status: 'busy',
+          updatedAt: new Date()
+        })
+        .where(eq(drivers.id, assignedDriverId));
+
+      // Create assignment history record
+      const historyId = uuidv4();
+      await tx.insert(driverAssignmentHistory).values({
+        id: historyId,
+        orderId,
+        assignmentId,
+        previousDriverId,
+        newDriverId: assignedDriverId,
+        changeType: previousDriverId ? 'reassigned' : 'assigned',
+        changeReason: previousDriverId ? 'Driver reassignment' : 'Initial assignment',
+        changedBy: assignedBy,
+        createdAt: new Date(),
+      });
     });
 
     return NextResponse.json({
@@ -288,13 +295,16 @@ export async function POST(req: NextRequest) {
 }
 
 export async function GET(req: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { searchParams } = new URL(req.url);
     const orderId = searchParams.get('orderId');
     const driverId = searchParams.get('driverId');
     const status = searchParams.get('status');
-    const page = parseInt(searchParams.get('page') || '1');
-    const limit = parseInt(searchParams.get('limit') || '10');
+    const page = clampInt(searchParams.get('page'), 1, 1, 100_000);
+    const limit = clampInt(searchParams.get('limit'), 10, 1, 200);
     const offset = (page - 1) * limit;
 
     // Build where conditions
@@ -347,13 +357,21 @@ export async function GET(req: NextRequest) {
       .limit(limit)
       .offset(offset);
 
+    const [{ total }] = await db
+      .select({ total: count() })
+      .from(driverAssignments)
+      .innerJoin(drivers, eq(driverAssignments.driverId, drivers.id))
+      .innerJoin(user, eq(drivers.userId, user.id))
+      .innerJoin(orders, eq(driverAssignments.orderId, orders.id))
+      .where(and(...whereConditions));
+
     return NextResponse.json({
       assignments,
       pagination: {
         page,
         limit,
-        total: assignments.length,
-        pages: Math.ceil(assignments.length / limit)
+        total,
+        pages: Math.ceil(total / limit)
       }
     });
 

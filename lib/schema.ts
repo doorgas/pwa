@@ -9,6 +9,7 @@ import {
   int,
   decimal,
   json,
+  index,
 } from 'drizzle-orm/mysql-core';
 
 // ✅ User table (customers)
@@ -44,7 +45,9 @@ export const user = mysqlTable('user', {
   note: text("note"), // Additional user note field
   createdAt: datetime("created_at").default(sql`CURRENT_TIMESTAMP`),
   updatedAt: datetime("updated_at").default(sql`CURRENT_TIMESTAMP`),
-});
+}, (table) => [
+  index('idx_user_phone').on(table.phone),
+]);
 
 // ✅ Accounts table (OAuth support: Google, Facebook)
 export const account = mysqlTable(
@@ -87,6 +90,29 @@ export const verification_tokens = mysqlTable(
     pk: primaryKey({ columns: [table.identifier, table.token, table.otp] }),
   })
 );
+
+// The two magic-link tables belong to the storefront. They are declared here only so
+// that `drizzle-kit push` from this repository does not drop them.
+// Global Magic Link Settings
+export const globalMagicLink = mysqlTable("global_magic_link", {
+  id: varchar("id", { length: 255 }).primaryKey(),
+  token: varchar("token", { length: 255 }).notNull().unique(),
+  isEnabled: boolean("is_enabled").default(true),
+  description: text("description"),
+  createdBy: varchar("created_by", { length: 255 }),
+  createdAt: datetime("created_at").default(sql`CURRENT_TIMESTAMP`),
+  updatedAt: datetime("updated_at").default(sql`CURRENT_TIMESTAMP`),
+});
+
+// Magic Link Usage Tracking
+export const magicLinkUsage = mysqlTable("magic_link_usage", {
+  id: varchar("id", { length: 255 }).primaryKey(),
+  userId: varchar("user_id", { length: 255 }).notNull(),
+  magicLinkId: varchar("magic_link_id", { length: 255 }).notNull(),
+  usedAt: datetime("used_at").default(sql`CURRENT_TIMESTAMP`),
+  ipAddress: varchar("ip_address", { length: 45 }),
+  userAgent: text("user_agent"),
+});
 
 // Product Categories
 export const categories = mysqlTable("categories", {
@@ -165,7 +191,9 @@ export const products = mysqlTable("products", {
   
   createdAt: datetime("created_at").default(sql`CURRENT_TIMESTAMP`),
   updatedAt: datetime("updated_at").default(sql`CURRENT_TIMESTAMP`),
-});
+}, (table) => [
+  index('idx_products_category_active').on(table.categoryId, table.isActive),
+]);
 
 // Product Variants (Size, Color, etc.)
 export const productVariants = mysqlTable("product_variants", {
@@ -188,7 +216,9 @@ export const productVariants = mysqlTable("product_variants", {
   outOfStock: boolean("out_of_stock").default(false),
   createdAt: datetime("created_at").default(sql`CURRENT_TIMESTAMP`),
   updatedAt: datetime("updated_at").default(sql`CURRENT_TIMESTAMP`),
-});
+}, (table) => [
+  index('idx_product_variants_product').on(table.productId, table.isActive, table.position),
+]);
 
 // Variation Attributes (Color, Size, Material, etc.)
 export const variationAttributes = mysqlTable("variation_attributes", {
@@ -281,7 +311,9 @@ export const productInventory = mysqlTable("product_inventory", {
   lastRestockDate: datetime("last_restock_date"),
   createdAt: datetime("created_at").default(sql`CURRENT_TIMESTAMP`),
   updatedAt: datetime("updated_at").default(sql`CURRENT_TIMESTAMP`),
-});
+}, (table) => [
+  index('idx_product_inventory_product_variant').on(table.productId, table.variantId),
+]);
 
 // Stock Movements (Audit trail for all inventory changes)
 export const stockMovements = mysqlTable("stock_movements", {
@@ -375,7 +407,11 @@ export const orders = mysqlTable("orders", {
   
   createdAt: datetime("created_at").default(sql`CURRENT_TIMESTAMP`),
   updatedAt: datetime("updated_at").default(sql`CURRENT_TIMESTAMP`),
-});
+}, (table) => [
+  index('idx_orders_user_created').on(table.userId, table.createdAt),
+  index('idx_orders_driver_delivery').on(table.assignedDriverId, table.deliveryStatus),
+  index('idx_orders_type_created').on(table.orderType, table.createdAt),
+]);
 
 // Order Items
 export const orderItems = mysqlTable("order_items", {
@@ -403,7 +439,9 @@ export const orderItems = mysqlTable("order_items", {
   addons: json("addons"), // Store selected addons as JSON
   groupTitle: varchar("group_title", { length: 255 }), // Add group title for addon groups
   createdAt: datetime("created_at").default(sql`CURRENT_TIMESTAMP`),
-});
+}, (table) => [
+  index('idx_order_items_order').on(table.orderId),
+]);
 
 // Returns
 export const returns = mysqlTable("returns", {
@@ -616,7 +654,9 @@ export const userLoyaltyPoints = mysqlTable("user_loyalty_points", {
   lastRedeemedAt: datetime("last_redeemed_at"),
   createdAt: datetime("created_at").default(sql`CURRENT_TIMESTAMP`),
   updatedAt: datetime("updated_at").default(sql`CURRENT_TIMESTAMP`),
-});
+}, (table) => [
+  index('idx_user_loyalty_points_user').on(table.userId),
+]);
 
 // ✅ Loyalty Points History
 export const loyaltyPointsHistory = mysqlTable("loyalty_points_history", {
@@ -635,7 +675,10 @@ export const loyaltyPointsHistory = mysqlTable("loyalty_points_history", {
   processedBy: varchar("processed_by", { length: 255 }), // admin user ID for manual adjustments
   metadata: json("metadata"), // additional data like conversion rates, settings used
   createdAt: datetime("created_at").default(sql`CURRENT_TIMESTAMP`),
-});
+}, (table) => [
+  index('idx_loyalty_history_user_type_created').on(table.userId, table.transactionType, table.createdAt),
+  index('idx_loyalty_history_order').on(table.orderId),
+]);
 
 // Relations
 export const usersRelations = relations(user, ({ many, one }) => ({
@@ -967,7 +1010,9 @@ export const productTags = mysqlTable("product_tags", {
   customValue: text("custom_value"), // For storing custom values when tag allows it
   sortOrder: int("sort_order").default(0),
   createdAt: datetime("created_at").default(sql`CURRENT_TIMESTAMP`),
-});
+}, (table) => [
+  index('idx_product_tags_product').on(table.productId),
+]);
 
 // Tag Groups Relations
 export const tagGroupsRelations = relations(tagGroups, ({ many }) => ({
@@ -1037,7 +1082,10 @@ export const twilioCallSessions = mysqlTable("twilio_call_sessions", {
   endedAt: datetime("ended_at"),
   duration: int("duration").default(0), // in seconds
   createdAt: datetime("created_at").default(sql`CURRENT_TIMESTAMP`),
-});
+}, (table) => [
+  index('idx_call_sessions_receiver_status').on(table.receiverId, table.status),
+  index('idx_call_sessions_conversation_status').on(table.conversationId, table.status),
+]);
 
 // Twilio Conversations Relations
 export const twilioConversationsRelations = relations(twilioConversations, ({ one, many }) => ({
@@ -1083,7 +1131,11 @@ export const chatConversations = mysqlTable("chat_conversations", {
   lastMessageAt: datetime("last_message_at"),
   createdAt: datetime("created_at").default(sql`CURRENT_TIMESTAMP`),
   updatedAt: datetime("updated_at").default(sql`CURRENT_TIMESTAMP`),
-});
+}, (table) => [
+  index('idx_chat_conversations_customer').on(table.customerId, table.isActive),
+  index('idx_chat_conversations_driver').on(table.driverId, table.isActive),
+  index('idx_chat_conversations_order').on(table.orderId),
+]);
 
 // ✅ Chat Messages
 export const chatMessages = mysqlTable("chat_messages", {
@@ -1095,7 +1147,9 @@ export const chatMessages = mysqlTable("chat_messages", {
   messageType: varchar("message_type", { length: 50 }).default("text"), // text, system
   isRead: boolean("is_read").default(false),
   createdAt: datetime("created_at").default(sql`CURRENT_TIMESTAMP`),
-});
+}, (table) => [
+  index('idx_chat_messages_conversation_created').on(table.conversationId, table.createdAt),
+]);
 
 // Chat Relations
 export const chatConversationsRelations = relations(chatConversations, ({ one, many }) => ({
@@ -1138,7 +1192,9 @@ export const driverOrderRejections = mysqlTable("driver_order_rejections", {
   rejectedAt: datetime("rejected_at").default(sql`CURRENT_TIMESTAMP`),
   reason: text("reason"), // Optional reason for rejection
   createdAt: datetime("created_at").default(sql`CURRENT_TIMESTAMP`),
-});
+}, (table) => [
+  index('idx_driver_rejections_driver_order').on(table.driverId, table.orderId),
+]);
 
 // Driver Order Rejections Relations
 export const driverOrderRejectionsRelations = relations(driverOrderRejections, ({ one }) => ({

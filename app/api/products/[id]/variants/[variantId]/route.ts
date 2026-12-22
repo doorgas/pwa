@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
 import { productVariants, products } from '@/lib/schema';
 import { eq } from 'drizzle-orm';
 
@@ -7,6 +8,9 @@ export async function DELETE(
   req: NextRequest,
   { params }: { params: Promise<{ id: string; variantId: string }> }
 ) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { id: productId, variantId } = await params;
     

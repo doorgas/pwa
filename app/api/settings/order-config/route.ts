@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
+import { InputError, routeError } from '@/lib/api-utils';
 import { settings } from '@/lib/schema';
 import { eq } from 'drizzle-orm';
 import { v4 as uuidv4 } from 'uuid';
@@ -8,6 +10,9 @@ const MIN_ORDER_KEY = 'order_minimum_order_value';
 const DRIVER_CUT_KEY = 'order_driver_cut_flat';
 
 export async function GET() {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const keys = [MIN_ORDER_KEY, DRIVER_CUT_KEY];
     const results = await Promise.all(keys.map(async (key) => {
@@ -46,6 +51,9 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const body = await req.json();
     const { minimum_order_value, driver_cut_flat } = body || {};
@@ -60,7 +68,7 @@ export async function POST(req: NextRequest) {
     const driverCut = parseOrZero(driver_cut_flat);
 
     const validateNonNegative = (num: number, name: string) => {
-      if (num < 0) throw new Error(`${name} cannot be negative`);
+      if (num < 0) throw new InputError(`${name} cannot be negative`);
     };
 
     validateNonNegative(minVal, 'Minimum order value');
@@ -81,9 +89,8 @@ export async function POST(req: NextRequest) {
     }
 
     return NextResponse.json({ success: true, message: 'Order settings updated successfully' });
-  } catch (error: any) {
-    console.error('Error updating order config:', error);
-    return NextResponse.json({ success: false, error: error.message || 'Failed to update order settings' }, { status: 400 });
+  } catch (error) {
+    return routeError('settings/order-config', error, 'Failed to update order settings');
   }
 }
 

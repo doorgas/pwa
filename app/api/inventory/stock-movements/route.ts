@@ -1,14 +1,25 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
+import {
+  InputError,
+  asEnum,
+  asId,
+  asNumber,
+  asOptionalText,
+  asString,
+  readJsonObject,
+  routeError,
+} from '@/lib/api-utils';
 import { productInventory, products, productVariants, stockMovements } from '@/lib/schema';
 import { v4 as uuidv4 } from 'uuid';
 import { eq, and, isNull, desc, inArray } from 'drizzle-orm';
 import { convertToGrams, isWeightBasedProduct } from '@/utils/weightUtils';
 
-// This would ideally be a separate table for stock movements
-// For now, we'll create a mock implementation that updates inventory directly
-
 export async function GET() {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     // Fetch stock movements with product and variant information
     const movements = await db
@@ -60,258 +71,145 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
-    const { 
-      productId, 
-      variantId, 
-      movementType, 
-      quantity, 
-      // Weight-based fields
-      weightQuantity,
-      weightUnit,
-      reason, 
-      location, 
-      reference, 
-      notes,
-      costPrice,
-      supplier 
-    } = await req.json();
-    
-    // Get product to determine stock management type
-    const product = await db.query.products.findFirst({
-      where: eq(products.id, productId),
-      columns: { stockManagementType: true, baseWeightUnit: true }
-    });
-
-    if (!product) {
-      return NextResponse.json({ error: 'Product not found' }, { status: 404 });
+    const body = await readJsonObject(req);
+    const productId = asId(body.productId);
+    const variantId = asId(body.variantId);
+    const movementType = asEnum(body.movementType, ['in', 'out', 'adjustment']);
+    const reason = asString(body.reason);
+    if (!productId || !movementType || !reason) {
+      throw new InputError('ProductId, movementType, and reason are required');
     }
+    const location = asOptionalText(body.location, 255) || null;
+    const reference = asOptionalText(body.reference, 255) || null;
+    const notes = asOptionalText(body.notes, 5000) || null;
+    const supplier = asOptionalText(body.supplier, 255) || null;
+    const costPrice = asNumber(body.costPrice || 0, 0, 99_999_999);
+    if (costPrice === null) throw new InputError('Invalid cost price');
 
+    // Get product to determine stock management type
+    const [product] = await db
+      .select({ stockManagementType: products.stockManagementType })
+      .from(products)
+      .where(eq(products.id, productId))
+      .limit(1);
+    if (!product) throw new InputError('Product not found', 404);
     const isWeightBased = isWeightBasedProduct(product.stockManagementType || 'quantity');
 
-    // Validate required fields based on stock management type
-    if (!productId || !movementType || !reason) {
-      return NextResponse.json({ error: 'ProductId, movementType, and reason are required' }, { status: 400 });
-    }
-
+    // One amount: grams for products sold by weight, pieces for all others
+    let amount: number;
     if (isWeightBased) {
-      if (!weightQuantity || !weightUnit) {
-        return NextResponse.json({ error: 'Weight quantity and unit are required for weight-based products' }, { status: 400 });
-      }
+      const unit = asEnum(body.weightUnit, ['grams', 'kg']);
+      const weight = asNumber(body.weightQuantity, 0, 1e9);
+      if (!unit || !weight) throw new InputError('Weight quantity and unit are required for weight-based products');
+      amount = convertToGrams(weight, unit);
     } else {
-      if (!quantity) {
-        return NextResponse.json({ error: 'Quantity is required for quantity-based products' }, { status: 400 });
+      const quantity = asNumber(body.quantity, 1, 1_000_000_000);
+      if (quantity === null || !Number.isInteger(quantity)) {
+        throw new InputError('Quantity is required for quantity-based products');
       }
+      amount = quantity;
     }
 
-    // Find existing inventory record
-    let whereConditions = [eq(productInventory.productId, productId)];
-    
-    if (variantId) {
-      whereConditions.push(eq(productInventory.variantId, variantId));
-    } else {
-      whereConditions.push(isNull(productInventory.variantId));
-    }
+    const now = new Date();
+    const movement = await db.transaction(async (tx) => {
+      const [current] = await tx
+        .select()
+        .from(productInventory)
+        .where(
+          and(
+            eq(productInventory.productId, productId),
+            variantId ? eq(productInventory.variantId, variantId) : isNull(productInventory.variantId)
+          )
+        )
+        .limit(1)
+        .for('update');
+      if (!current && movementType === 'out') throw new InputError('Cannot remove stock from non-existent inventory');
 
-    const existingInventory = await db
-      .select()
-      .from(productInventory)
-      .where(and(...whereConditions))
-      .limit(1);
-    
-    let newQuantity = 0;
-    let newWeightQuantity = 0;
-    let inventoryId = '';
+      const previous = isWeightBased ? Number(current?.weightQuantity) || 0 : current?.quantity || 0;
+      // For adjustments, the amount is the new total
+      const next =
+        movementType === 'in' ? previous + amount : movementType === 'out' ? previous - amount : amount;
+      if (next < 0) throw new InputError('Insufficient stock for this movement');
 
-    // Convert weight to grams if weight-based
-    const weightInGrams = isWeightBased ? convertToGrams(weightQuantity, weightUnit) : 0;
+      const stock = isWeightBased
+        ? {
+            weightQuantity: next.toFixed(2),
+            availableWeight: (next - (Number(current?.reservedWeight) || 0)).toFixed(2),
+          }
+        : { quantity: next, availableQuantity: next - (current?.reservedQuantity || 0) };
+      const restocked = movementType === 'in' ? { lastRestockDate: now, ...(supplier ? { supplier } : {}) } : {};
 
-    if (existingInventory.length > 0) {
-      const current = existingInventory[0];
-      inventoryId = current.id;
-      
-      if (isWeightBased) {
-        // Handle weight-based movements
-        const currentWeight = parseFloat(current.weightQuantity || '0');
-        
-        switch (movementType) {
-          case 'in':
-            newWeightQuantity = currentWeight + weightInGrams;
-            break;
-          case 'out':
-            newWeightQuantity = currentWeight - weightInGrams;
-            if (newWeightQuantity < 0) {
-              return NextResponse.json({ error: 'Insufficient stock for this movement' }, { status: 400 });
-            }
-            break;
-          case 'adjustment':
-            newWeightQuantity = weightInGrams; // For adjustments, weight is the new total
-            break;
-          default:
-            return NextResponse.json({ error: 'Invalid movement type' }, { status: 400 });
-        }
-
-        // Update existing weight-based inventory
-        await db
+      const inventoryId = current?.id ?? uuidv4();
+      if (current) {
+        await tx
           .update(productInventory)
-          .set({
-            weightQuantity: newWeightQuantity.toString(),
-            availableWeight: (newWeightQuantity - parseFloat(current.reservedWeight || '0')).toString(),
-            lastRestockDate: movementType === 'in' ? new Date() : current.lastRestockDate,
-            supplier: (movementType === 'in' && supplier) ? supplier : current.supplier,
-          })
-          .where(eq(productInventory.id, current.id));
+          .set({ ...stock, ...restocked, updatedAt: now })
+          .where(eq(productInventory.id, inventoryId));
       } else {
-        // Handle quantity-based movements
-        switch (movementType) {
-          case 'in':
-            newQuantity = current.quantity + quantity;
-            break;
-          case 'out':
-            newQuantity = current.quantity - quantity;
-            if (newQuantity < 0) {
-              return NextResponse.json({ error: 'Insufficient stock for this movement' }, { status: 400 });
-            }
-            break;
-          case 'adjustment':
-            newQuantity = quantity; // For adjustments, quantity is the new total
-            break;
-          default:
-            return NextResponse.json({ error: 'Invalid movement type' }, { status: 400 });
-        }
-
-        // Update existing quantity-based inventory
-        await db
-          .update(productInventory)
-          .set({
-            quantity: newQuantity,
-            availableQuantity: newQuantity - (current.reservedQuantity || 0),
-            lastRestockDate: movementType === 'in' ? new Date() : current.lastRestockDate,
-            supplier: (movementType === 'in' && supplier) ? supplier : current.supplier,
-          })
-          .where(eq(productInventory.id, current.id));
-      }
-    } else {
-      // Create new inventory record if it doesn't exist
-      if (movementType === 'out') {
-        return NextResponse.json({ error: 'Cannot remove stock from non-existent inventory' }, { status: 400 });
-      }
-
-      inventoryId = uuidv4();
-
-      if (isWeightBased) {
-        newWeightQuantity = movementType === 'in' ? weightInGrams : (movementType === 'adjustment' ? weightInGrams : 0);
-        
-        await db.insert(productInventory).values({
+        await tx.insert(productInventory).values({
           id: inventoryId,
           productId,
-          variantId: variantId || null,
-          // Set quantity fields to 0 for weight-based products
+          variantId,
           quantity: 0,
           reservedQuantity: 0,
           availableQuantity: 0,
           reorderPoint: 0,
           reorderQuantity: 0,
-          // Set weight fields
-          weightQuantity: newWeightQuantity.toString(),
-          reservedWeight: '0.00',
-          availableWeight: newWeightQuantity.toString(),
-          reorderWeightPoint: '0.00',
-          reorderWeightQuantity: '0.00',
-          location: location || null,
-          supplier: supplier || null,
-          lastRestockDate: movementType === 'in' ? new Date() : null,
-        });
-      } else {
-        newQuantity = movementType === 'in' ? quantity : (movementType === 'adjustment' ? quantity : 0);
-        
-        await db.insert(productInventory).values({
-          id: inventoryId,
-          productId,
-          variantId: variantId || null,
-          quantity: newQuantity,
-          reservedQuantity: 0,
-          availableQuantity: newQuantity,
-          reorderPoint: 0,
-          reorderQuantity: 0,
-          // Set weight fields to 0 for quantity-based products
           weightQuantity: '0.00',
           reservedWeight: '0.00',
           availableWeight: '0.00',
           reorderWeightPoint: '0.00',
           reorderWeightQuantity: '0.00',
-          location: location || null,
-          supplier: supplier || null,
-          lastRestockDate: movementType === 'in' ? new Date() : null,
+          location,
+          supplier,
+          ...stock,
+          ...restocked,
         });
       }
-    }
 
-    // Insert record into stock_movements table for audit trail
-    const movementId = uuidv4();
-    const previousQuantity = existingInventory.length > 0 ? existingInventory[0].quantity : 0;
-    const previousWeightQuantity = existingInventory.length > 0 ? parseFloat(existingInventory[0].weightQuantity || '0') : 0;
-    
-    await db.insert(stockMovements).values({
-      id: movementId,
-      inventoryId,
-      productId,
-      variantId: variantId || null,
-      movementType,
-      // Quantity-based fields
-      quantity: quantity || 0,
-      previousQuantity,
-      newQuantity,
-      // Weight-based fields
-      weightQuantity: weightInGrams.toString(),
-      previousWeightQuantity: previousWeightQuantity.toString(),
-      newWeightQuantity: newWeightQuantity.toString(),
-      reason,
-      location: location || null,
-      reference: reference || null,
-      notes: notes || null,
-      costPrice: costPrice || null,
-      supplier: supplier || null,
-      processedBy: null, // TODO: Add current admin user ID when authentication is implemented
-      createdAt: new Date(),
+      const record = {
+        id: uuidv4(),
+        inventoryId,
+        productId,
+        variantId,
+        movementType,
+        quantity: isWeightBased ? 0 : amount,
+        previousQuantity: isWeightBased ? current?.quantity || 0 : previous,
+        newQuantity: isWeightBased ? current?.quantity || 0 : next,
+        weightQuantity: (isWeightBased ? amount : 0).toFixed(2),
+        previousWeightQuantity: (isWeightBased ? previous : 0).toFixed(2),
+        newWeightQuantity: (isWeightBased ? next : 0).toFixed(2),
+        reason,
+        location,
+        reference,
+        notes,
+        costPrice: costPrice ? costPrice.toFixed(2) : null,
+        supplier,
+        processedBy: auth.admin.id,
+        createdAt: now,
+      };
+      await tx.insert(stockMovements).values(record);
+      return record;
     });
-    
-    const movementRecord = {
-      id: movementId,
-      inventoryId,
-      productId,
-      variantId: variantId || null,
-      movementType,
-      // Quantity-based fields
-      quantity: quantity || 0,
-      previousQuantity,
-      newQuantity,
-      // Weight-based fields
-      weightQuantity: weightInGrams,
-      previousWeightQuantity,
-      newWeightQuantity,
-      stockManagementType: product.stockManagementType,
-      reason,
-      location: location || null,
-      reference: reference || null,
-      notes: notes || null,
-      costPrice: costPrice || null,
-      supplier: supplier || null,
-      createdAt: new Date(),
-    };
-    
-    return NextResponse.json(movementRecord, { status: 201 });
+
+    return NextResponse.json({ ...movement, stockManagementType: product.stockManagementType }, { status: 201 });
   } catch (error) {
-    console.error('Error creating stock movement:', error);
-    return NextResponse.json({ error: 'Failed to create stock movement' }, { status: 500 });
+    return routeError('inventory/stock-movements', error, 'Failed to create stock movement');
   }
 }
 
 export async function DELETE(req: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
-    const { ids } = await req.json();
+    const { ids } = (await req.json().catch(() => ({}))) as { ids?: string[] };
     
-    if (!ids || !Array.isArray(ids) || ids.length === 0) {
+    if (!ids || !Array.isArray(ids) || ids.length === 0 || ids.length > 5000 || !ids.every((id) => typeof id === 'string')) {
       return NextResponse.json({ error: 'Array of stock movement IDs is required' }, { status: 400 });
     }
     
@@ -320,7 +218,7 @@ export async function DELETE(req: NextRequest) {
     // However, for admin purposes, we'll allow it with a warning.
     
     // Delete all stock movements with the provided IDs
-    const deletedMovements = await db
+    await db
       .delete(stockMovements)
       .where(inArray(stockMovements.id, ids));
     

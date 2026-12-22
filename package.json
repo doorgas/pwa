@@ -12,7 +12,6 @@
     "db:studio": "drizzle-kit studio"
   },
   "dependencies": {
-    "@auth/drizzle-adapter": "^1.9.1",
     "@googlemaps/js-api-loader": "^1.16.10",
     "@radix-ui/react-avatar": "^1.1.10",
     "@radix-ui/react-dialog": "^1.1.14",
@@ -35,30 +34,26 @@
     "@tiptap/react": "^2.22.3",
     "@tiptap/starter-kit": "^2.22.3",
     "@vercel/blob": "^2.0.0",
-    "bcrypt": "^5.1.1",
-    "bcryptjs": "^3.0.2",
+    "bcrypt": "^6.0.0",
     "browser-image-compression": "^2.0.2",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
-    "drizzle-orm": "^0.43.1",
-    "html2canvas": "^1.4.1",
-    "jspdf": "^2.5.1",
+    "drizzle-orm": "^0.45.4",
+    "jspdf": "^4.2.1",
     "lucide-react": "^0.525.0",
     "mysql2": "^3.26.5",
+    "nanoid": "^5.1.16",
     "next": "15.5.31",
     "next-auth": "^4.24.15",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "sib-api-v3-sdk": "^8.5.0",
     "tailwind-merge": "^3.3.1",
     "uuid": "^11.1.1",
-    "xlsx": "^0.18.5",
-    "zod": "^3.24.4"
+    "xlsx": "^0.18.5"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",
-    "@types/bcrypt": "^5.0.2",
-    "@types/bcryptjs": "^2.4.6",
+    "@types/bcrypt": "^6.0.0",
     "@types/google.maps": "^3.58.1",
     "@types/node": "^20",
     "@types/react": "^19",
@@ -68,5 +63,11 @@
     "tailwindcss": "^4",
     "tw-animate-css": "^1.3.5",
     "typescript": "^5"
+  },
+  "overrides": {
+    "next": {
+      "postcss": "^8.5.23"
+    },
+    "zod": "^4.6.6"
   }
 }

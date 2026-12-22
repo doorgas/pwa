@@ -1,10 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
+import { InputError, readJsonObject, routeError } from '@/lib/api-utils';
+import { pickColumns } from '@/lib/pick-columns';
 import { returns, orders, user } from '@/lib/schema';
 import { v4 as uuidv4 } from 'uuid';
 import { eq } from 'drizzle-orm';
 
 export async function GET() {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const allReturns = await db
       .select({
@@ -32,7 +38,13 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
+    const body = await readJsonObject(req);
+    pickColumns(returns, body, ['orderId', 'userId', 'reason', 'description', 'refundAmount', 'restockFee', 'adminNotes']); // refuses values of the wrong type or length
+    if (Number(body.refundAmount || 0) < 0 || Number(body.restockFee || 0) < 0) throw new InputError('Amounts cannot be negative');
     const { 
       orderId, 
       userId, 
@@ -41,7 +53,7 @@ export async function POST(req: NextRequest) {
       refundAmount, 
       restockFee, 
       adminNotes 
-    } = await req.json();
+    } = body as Record<string, any>;
     
     // Validate required fields
     if (!orderId || !reason) {
@@ -68,7 +80,6 @@ export async function POST(req: NextRequest) {
     
     return NextResponse.json(newReturn, { status: 201 });
   } catch (error) {
-    console.error('Error creating return:', error);
-    return NextResponse.json({ error: 'Failed to create return' }, { status: 500 });
+    return routeError('returns', error, 'Failed to create return');
   }
 } 

@@ -1,4 +1,5 @@
 'use client';
+import { useSession } from 'next-auth/react';
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
 
 // Define available currencies (copied from API route to avoid server imports)
@@ -54,10 +55,11 @@ export const CurrencyProvider: React.FC<CurrencyProviderProps> = ({ children }) 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Fetch current currency settings on mount
+  // The setting is only available to signed-in admins, so load it once there is a session
+  const { status } = useSession();
   useEffect(() => {
-    fetchCurrencySettings();
-  }, []);
+    if (status === 'authenticated') fetchCurrencySettings();
+  }, [status]);
 
   const fetchCurrencySettings = async () => {
     try {

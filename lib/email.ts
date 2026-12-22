@@ -1,4 +1,11 @@
+/** Customers who signed up by phone have a made-up address; nothing may ever be sent to it. */
+export function isDeliverableEmail(address: string | null | undefined): address is string {
+  return !!address && address.includes('@') && !address.trim().toLowerCase().endsWith('@phone.placeholder');
+}
+
 export async function sendTextEmail(to: string, subject: string, text: string) {
+  if (!isDeliverableEmail(to)) return null;
+
   const res = await fetch('https://api.brevo.com/v3/smtp/email', {
     method: 'POST',
     headers: {
@@ -11,12 +18,12 @@ export async function sendTextEmail(to: string, subject: string, text: string) {
       subject,
       textContent: text,
     }),
+    signal: AbortSignal.timeout(8000),
   });
 
   if (!res.ok) {
-    const error = await res.json();
-    console.error('Brevo Error:', error);
-    throw new Error(error.message || 'Failed to send email');
+    console.error('[email] Brevo answered', res.status, await res.text().catch(() => ''));
+    throw new Error('Failed to send email');
   }
 
   return await res.json();

@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
+import { InputError, asNumber, readJsonObject, routeError } from '@/lib/api-utils';
+import { pickColumns } from '@/lib/pick-columns';
 import { productInventory, products, productVariants } from '@/lib/schema';
 import { eq } from 'drizzle-orm';
 import { convertToGrams, isWeightBasedProduct } from '@/utils/weightUtils';
@@ -8,6 +11,9 @@ export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
     
@@ -47,9 +53,12 @@ export async function PUT(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
-    const updateData = await req.json();
+    const body = await readJsonObject(req);
 
     // Get current record and product info
     const currentRecord = await db
@@ -71,54 +80,44 @@ export async function PUT(
     const current = currentRecord[0];
     const stockManagementType = current.product?.stockManagementType || 'quantity';
 
-    // Handle weight-based or quantity-based updates
     if (isWeightBasedProduct(stockManagementType)) {
-      // Weight-based inventory updates
-      if (updateData.weightQuantity !== undefined || updateData.reservedWeight !== undefined) {
-        const newWeightQuantity = updateData.weightQuantity !== undefined 
-          ? (typeof updateData.weightQuantity === 'string' ? parseFloat(updateData.weightQuantity) : updateData.weightQuantity)
-          : parseFloat(current.inventory.weightQuantity || '0');
-        
-        const newReservedWeight = updateData.reservedWeight !== undefined 
-          ? (typeof updateData.reservedWeight === 'string' ? parseFloat(updateData.reservedWeight) : updateData.reservedWeight)
-          : parseFloat(current.inventory.reservedWeight || '0');
-        
-        updateData.availableWeight = (newWeightQuantity - newReservedWeight).toString();
+      // Amounts may be entered in another unit; stock is stored in grams.
+      const toGrams = (amount: unknown, unit: unknown) => {
+        const value = asNumber(amount, 0, 1e9);
+        if (value === null || (unit !== 'grams' && unit !== 'kg')) throw new InputError('Invalid weight');
+        return convertToGrams(value, unit);
+      };
+      if (body.weightQuantityInput && body.weightUnit) {
+        body.weightQuantity = toGrams(body.weightQuantityInput, body.weightUnit);
       }
-
-      // Convert weight units if provided
-      if (updateData.weightQuantityInput && updateData.weightUnit) {
-        const weightInGrams = convertToGrams(updateData.weightQuantityInput, updateData.weightUnit);
-        updateData.weightQuantity = weightInGrams.toString();
-        delete updateData.weightQuantityInput;
-        delete updateData.weightUnit;
-      }
-
-      if (updateData.reservedWeightInput && updateData.reservedWeightUnit) {
-        const reservedInGrams = convertToGrams(updateData.reservedWeightInput, updateData.reservedWeightUnit);
-        updateData.reservedWeight = reservedInGrams.toString();
-        delete updateData.reservedWeightInput;
-        delete updateData.reservedWeightUnit;
-      }
-    } else {
-      // Quantity-based inventory updates
-      if (updateData.quantity !== undefined || updateData.reservedQuantity !== undefined) {
-        const newQuantity = updateData.quantity !== undefined ? updateData.quantity : current.inventory.quantity;
-        const newReserved = updateData.reservedQuantity !== undefined ? updateData.reservedQuantity : current.inventory.reservedQuantity;
-        
-        updateData.availableQuantity = newQuantity - newReserved;
+      if (body.reservedWeightInput && body.reservedWeightUnit) {
+        body.reservedWeight = toGrams(body.reservedWeightInput, body.reservedWeightUnit);
       }
     }
 
-    // Handle date conversion
-    if (updateData.lastRestockDate) {
-      updateData.lastRestockDate = new Date(updateData.lastRestockDate);
+    const updateData = pickColumns(productInventory, body, [
+      'quantity', 'reservedQuantity', 'reorderPoint', 'reorderQuantity', 'weightQuantity', 'reservedWeight',
+      'reorderWeightPoint', 'reorderWeightQuantity', 'location', 'supplier', 'lastRestockDate',
+    ]);
+
+    // What is available always follows from the total and the reserved amount.
+    const quantity = updateData.quantity ?? current.inventory.quantity;
+    const reservedQuantity = updateData.reservedQuantity ?? current.inventory.reservedQuantity ?? 0;
+    const weight = Number(updateData.weightQuantity ?? current.inventory.weightQuantity ?? 0);
+    const reservedWeight = Number(updateData.reservedWeight ?? current.inventory.reservedWeight ?? 0);
+    if (Math.min(quantity, reservedQuantity, weight, reservedWeight) < 0) {
+      throw new InputError('Quantities cannot be negative');
     }
 
     // Update the inventory record
     await db
       .update(productInventory)
-      .set(updateData)
+      .set({
+        ...updateData,
+        availableQuantity: quantity - reservedQuantity,
+        availableWeight: (weight - reservedWeight).toFixed(2),
+        updatedAt: new Date(),
+      })
       .where(eq(productInventory.id, id));
 
     // Fetch and return the updated record
@@ -145,8 +144,7 @@ export async function PUT(
 
     return NextResponse.json(updatedRecord[0]);
   } catch (error) {
-    console.error('Error updating inventory record:', error);
-    return NextResponse.json({ error: 'Failed to update inventory record' }, { status: 500 });
+    return routeError('inventory', error, 'Failed to update inventory record');
   }
 }
 
@@ -154,6 +152,9 @@ export async function DELETE(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
     

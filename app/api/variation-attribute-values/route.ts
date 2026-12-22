@@ -1,10 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
+import { routeError } from '@/lib/api-utils';
 import { variationAttributeValues, variationAttributes } from '@/lib/schema';
 import { v4 as uuidv4 } from 'uuid';
 import { eq } from 'drizzle-orm';
 
 export async function GET(req: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { searchParams } = new URL(req.url);
     const attributeId = searchParams.get('attributeId');
@@ -36,6 +41,9 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { 
       attributeId, 
@@ -77,11 +85,7 @@ export async function POST(req: NextRequest) {
     await db.insert(variationAttributeValues).values(newValue);
     
     return NextResponse.json(newValue, { status: 201 });
-  } catch (error: any) {
-    console.error('Error creating variation attribute value:', error);
-    if (error.code === 'ER_DUP_ENTRY') {
-      return NextResponse.json({ error: 'Value slug already exists for this attribute' }, { status: 409 });
-    }
-    return NextResponse.json({ error: 'Failed to create variation attribute value' }, { status: 500 });
+  } catch (error) {
+    return routeError('variation-attributes', error, 'Failed to create variation attribute value', 'Value slug already exists for this attribute');
   }
 } 

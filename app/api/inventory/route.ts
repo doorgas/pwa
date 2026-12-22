@@ -1,11 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { requireAdmin } from '@/lib/api-auth';
+import { InputError, asEnum, asId, asNumber, readJsonObject, routeError } from '@/lib/api-utils';
+import { pickColumns } from '@/lib/pick-columns';
 import { productInventory, products, productVariants } from '@/lib/schema';
 import { v4 as uuidv4 } from 'uuid';
 import { eq, inArray } from 'drizzle-orm';
 import { convertToGrams, isWeightBasedProduct } from '@/utils/weightUtils';
 
 export async function GET() {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const allInventory = await db
       .select({
@@ -34,7 +40,25 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
+    const body = await readJsonObject(req);
+    if (!asId(body.productId)) throw new InputError('A product is required');
+    for (const field of [
+      'quantity', 'reservedQuantity', 'reorderPoint', 'reorderQuantity',
+      'weightQuantity', 'reservedWeight', 'reorderWeightPoint', 'reorderWeightQuantity',
+    ]) {
+      const value = asNumber(body[field] || 0, 0, 1e9);
+      if (value === null) throw new InputError(`Invalid value for ${field}`);
+      body[field] = field.toLowerCase().includes('weight') ? value : Math.trunc(value);
+    }
+    for (const field of ['weightUnit', 'reservedWeightUnit', 'reorderWeightPointUnit', 'reorderWeightQuantityUnit']) {
+      if (body[field] && !asEnum(body[field], ['grams', 'kg'])) throw new InputError(`Invalid value for ${field}`);
+    }
+    pickColumns(productInventory, body, ['variantId', 'location', 'supplier', 'lastRestockDate']);
+
     const { 
       productId, 
       variantId, 
@@ -54,7 +78,7 @@ export async function POST(req: NextRequest) {
       location, 
       supplier, 
       lastRestockDate 
-    } = await req.json();
+    } = body as Record<string, any>;
     
     // Get product to determine stock management type
     const product = await db.query.products.findFirst({
@@ -121,16 +145,18 @@ export async function POST(req: NextRequest) {
     
     return NextResponse.json(newInventory, { status: 201 });
   } catch (error) {
-    console.error('Error creating inventory record:', error);
-    return NextResponse.json({ error: 'Failed to create inventory record' }, { status: 500 });
+    return routeError('inventory', error, 'Failed to create inventory record');
   }
 }
 
 export async function DELETE(req: NextRequest) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
-    const { ids } = await req.json();
+    const { ids } = (await req.json().catch(() => ({}))) as { ids?: string[] };
     
-    if (!ids || !Array.isArray(ids) || ids.length === 0) {
+    if (!ids || !Array.isArray(ids) || ids.length === 0 || ids.length > 5000 || !ids.every((id) => typeof id === 'string')) {
       return NextResponse.json({ error: 'Array of inventory IDs is required' }, { status: 400 });
     }
     

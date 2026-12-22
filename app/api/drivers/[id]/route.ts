@@ -1,12 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
-import { drivers, user, driverAssignments, orders } from '@/lib/schema';
-import { eq, and, or, count } from 'drizzle-orm';
+import { requireAdmin } from '@/lib/api-auth';
+import { asString, readJsonObject, routeError } from '@/lib/api-utils';
+import { getDriverStats } from '@/lib/driver-stats';
+import { pickColumns } from '@/lib/pick-columns';
+import { drivers, user, driverAssignments } from '@/lib/schema';
+import { eq, and, ne, or } from 'drizzle-orm';
 
 export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
 
@@ -39,63 +46,8 @@ export async function GET(
       );
     }
 
-    // Get comprehensive statistics using orders table only
-    const driverInfo = driverData[0];
-    
-    // Get total orders assigned to this driver
-    const totalAssignments = await db
-      .select({ count: count() })
-      .from(orders)
-      .where(eq(orders.assignedDriverId, id));
-
-    // Get active assignments (in progress)
-    const activeAssignments = await db
-      .select({ count: count() })
-      .from(orders)
-      .where(
-        and(
-          eq(orders.assignedDriverId, id),
-          or(
-            eq(orders.deliveryStatus, 'assigned'),
-            eq(orders.deliveryStatus, 'picked_up'),
-            eq(orders.deliveryStatus, 'out_for_delivery')
-          )
-        )
-      );
-
-    // Get completed deliveries
-    const completedDeliveries = await db
-      .select({ count: count() })
-      .from(orders)
-      .where(
-        and(
-          eq(orders.assignedDriverId, id),
-          eq(orders.deliveryStatus, 'delivered')
-        )
-      );
-
-    // Get failed deliveries
-    const failedDeliveries = await db
-      .select({ count: count() })
-      .from(orders)
-      .where(
-        and(
-          eq(orders.assignedDriverId, id),
-          eq(orders.deliveryStatus, 'failed')
-        )
-      );
-
-    const driverWithStats = {
-      ...driverInfo,
-      activeAssignments: activeAssignments[0]?.count || 0,
-      totalAssignments: totalAssignments[0]?.count || 0,
-      completedDeliveries: completedDeliveries[0]?.count || 0,
-      failedDeliveries: failedDeliveries[0]?.count || 0,
-      directOrderAssignments: 0, // Simplified: all assignments are in orders table now
-      successRate: totalAssignments[0]?.count > 0 
-        ? Math.round((completedDeliveries[0]?.count || 0) / totalAssignments[0]?.count * 100)
-        : 0
-    };
+    const statsOf = await getDriverStats([id]);
+    const driverWithStats = { ...driverData[0], ...statsOf(id) };
 
     return NextResponse.json(driverWithStats);
 
@@ -112,38 +64,13 @@ export async function PUT(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
-    const body = await req.json();
-    const {
-      // User fields
-      name,
-      phone,
-      city,
-      address,
-      state,
-      postalCode,
-      country,
-      
-      // Driver fields
-      licenseNumber,
-      vehicleType,
-      vehicleMake,
-      vehicleModel,
-      vehicleYear,
-      vehiclePlateNumber,
-      vehicleColor,
-      baseLocation,
-      baseLatitude,
-      baseLongitude,
-      currentLatitude,
-      currentLongitude,
-      maxDeliveryRadius,
-      emergencyContact,
-      emergencyContactName,
-      status,
-      isActive
-    } = body;
+    const body = await readJsonObject(req);
+    const licenseNumber = asString(body.licenseNumber);
 
     // Get existing driver
     const existingDriver = await db
@@ -168,7 +95,7 @@ export async function PUT(
         .from(drivers)
         .where(and(
           eq(drivers.licenseNumber, licenseNumber),
-          eq(drivers.id, id) // Exclude current driver
+          ne(drivers.id, id) // Exclude current driver
         ))
         .limit(1);
 
@@ -180,59 +107,35 @@ export async function PUT(
       }
     }
 
-    // Update user record
-    if (name || phone || city || address || state || postalCode || country) {
-      const userUpdates: any = { 
-        updatedAt: new Date(),
-        userType: 'driver' // Ensure userType remains as 'driver'
-      };
-      if (name) userUpdates.name = name;
-      if (phone) userUpdates.phone = phone;
-      if (city) userUpdates.city = city;
-      if (address) userUpdates.address = address;
-      if (state) userUpdates.state = state;
-      if (postalCode) userUpdates.postalCode = postalCode;
-      if (country) userUpdates.country = country;
+    // Text fields are only changed when filled in; numbers and switches whenever they are sent.
+    const filled = Object.fromEntries(Object.entries(body).filter(([, value]) => value !== '' && value !== null));
+    const userUpdates = pickColumns(user, filled, ['name', 'phone', 'city', 'address', 'state', 'postalCode', 'country']);
+    const driverUpdates = {
+      ...pickColumns(drivers, filled, [
+        'licenseNumber', 'vehicleType', 'vehicleMake', 'vehicleModel', 'vehicleYear', 'vehiclePlateNumber',
+        'vehicleColor', 'baseLocation', 'maxDeliveryRadius', 'emergencyContact', 'emergencyContactName', 'status',
+        'isActive',
+      ]),
+      ...pickColumns(drivers, body, ['baseLatitude', 'baseLongitude', 'currentLatitude', 'currentLongitude']),
+    };
 
-      await db
-        .update(user)
-        .set(userUpdates)
-        .where(eq(user.id, driverRecord.userId));
-    }
-
-    // Update driver record
-    const driverUpdates: any = { updatedAt: new Date() };
-    if (licenseNumber) driverUpdates.licenseNumber = licenseNumber;
-    if (vehicleType) driverUpdates.vehicleType = vehicleType;
-    if (vehicleMake) driverUpdates.vehicleMake = vehicleMake;
-    if (vehicleModel) driverUpdates.vehicleModel = vehicleModel;
-    if (vehicleYear) driverUpdates.vehicleYear = vehicleYear;
-    if (vehiclePlateNumber) driverUpdates.vehiclePlateNumber = vehiclePlateNumber;
-    if (vehicleColor) driverUpdates.vehicleColor = vehicleColor;
-    if (baseLocation) driverUpdates.baseLocation = baseLocation;
-    if (baseLatitude !== undefined) driverUpdates.baseLatitude = baseLatitude ? parseFloat(baseLatitude) : null;
-    if (baseLongitude !== undefined) driverUpdates.baseLongitude = baseLongitude ? parseFloat(baseLongitude) : null;
-    if (currentLatitude !== undefined) driverUpdates.currentLatitude = currentLatitude ? parseFloat(currentLatitude) : null;
-    if (currentLongitude !== undefined) driverUpdates.currentLongitude = currentLongitude ? parseFloat(currentLongitude) : null;
-    if (maxDeliveryRadius) driverUpdates.maxDeliveryRadius = maxDeliveryRadius;
-    if (emergencyContact) driverUpdates.emergencyContact = emergencyContact;
-    if (emergencyContactName) driverUpdates.emergencyContactName = emergencyContactName;
-    if (status) driverUpdates.status = status;
-    if (isActive !== undefined) driverUpdates.isActive = isActive;
-
-    await db
-      .update(drivers)
-      .set(driverUpdates)
-      .where(eq(drivers.id, id));
+    await db.transaction(async (tx) => {
+      if (Object.keys(userUpdates).length > 0) {
+        await tx
+          .update(user)
+          .set({ ...userUpdates, userType: 'driver', updatedAt: new Date() })
+          .where(eq(user.id, driverRecord.userId));
+      }
+      await tx
+        .update(drivers)
+        .set({ ...driverUpdates, updatedAt: new Date() })
+        .where(eq(drivers.id, id));
+    });
 
     return NextResponse.json({ message: 'Driver updated successfully' });
 
   } catch (error) {
-    console.error('Error updating driver:', error);
-    return NextResponse.json(
-      { error: 'Failed to update driver' },
-      { status: 500 }
-    );
+    return routeError('drivers', error, 'Failed to update driver', 'License number already exists');
   }
 }
 
@@ -240,6 +143,9 @@ export async function DELETE(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAdmin();
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
 
