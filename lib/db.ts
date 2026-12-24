@@ -2,9 +2,14 @@ import { drizzle } from 'drizzle-orm/mysql2';
 import mysql from 'mysql2/promise';
 import * as schema from './schema'; // ✅ ensure this imports all table definitions
 
+// The password is read from DB_PASS, or from DB_PASSWORD when only that is set,
+// since hosting dashboards and the storefront use either name.
+const dbPassword = process.env.DB_PASS || process.env.DB_PASSWORD || '';
+
 // Name the variables that are missing or empty, so a deployment with a mistyped
 // or unset variable can be fixed from the log alone. Values are never logged.
-const missingDbVars = ['DB_HOST', 'DB_USER', 'DB_PASS', 'DB_NAME'].filter((name) => !process.env[name]?.trim());
+const missingDbVars = ['DB_HOST', 'DB_USER', 'DB_NAME'].filter((name) => !process.env[name]?.trim());
+if (!dbPassword.trim()) missingDbVars.push('DB_PASS (or DB_PASSWORD)');
 if (missingDbVars.length > 0) {
   console.warn(
     `Database environment variables not configured: ${missingDbVars.join(', ')} ${missingDbVars.length === 1 ? 'is' : 'are'} missing or empty. ` +
@@ -37,7 +42,7 @@ function createPool(): mysql.Pool {
   return mysql.createPool({
     host: process.env.DB_HOST || 'localhost',
     user: process.env.DB_USER || '',
-    password: process.env.DB_PASS || '',
+    password: dbPassword,
     database: process.env.DB_NAME || '',
     port: intFromEnv('DB_PORT', 3306, 1, 65535),
     ssl: sslFromEnv(),
