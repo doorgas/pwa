@@ -1,11 +1,9 @@
 /**
  * Where the MySQL connection settings come from.
  *
- * Either the separate variables DB_HOST, DB_PORT, DB_USER, DB_PASS (or
- * DB_PASSWORD), DB_NAME and DB_SSL, or a single DATABASE_URL such as
- * mysql://user:password@host:3306/database, which is what hosting panels hand
- * out. A separate variable always wins over the same field in the URL, so
- * DB_HOST can replace a URL's 127.0.0.1 when the app runs on another server.
+ * A single DATABASE_URL such as mysql://user:password@host:3306/database, which
+ * is what hosting panels hand out. Add ?ssl=true to encrypt the connection and
+ * verify the server certificate, or ?ssl=no-verify to only encrypt.
  *
  * No imports: drizzle.config.ts loads this file outside the Next.js build.
  */
@@ -17,7 +15,7 @@ export interface DbConnectionSettings {
   database: string;
   /** "true" verifies the server certificate, "no-verify" only encrypts, "" is a plain connection. */
   ssl: 'true' | 'no-verify' | '';
-  /** Variable names that are missing or empty; never values. */
+  /** What is missing: DATABASE_URL itself, or parts of it; never values. */
   missing: string[];
   /** Set when DATABASE_URL is present but cannot be read. */
   urlProblem?: string;
@@ -104,52 +102,33 @@ function parseDatabaseUrl(raw: string): { fields: UrlFields; problem?: string; h
 }
 
 export function dbConnectionSettings(env: NodeJS.ProcessEnv = process.env): DbConnectionSettings {
-  const own = (name: string) => {
-    const value = env[name];
-    return value && value.trim() ? value : undefined;
-  };
-
-  const rawUrl = own('DATABASE_URL');
+  const rawUrl = env.DATABASE_URL && env.DATABASE_URL.trim() ? env.DATABASE_URL : undefined;
   const parsed = rawUrl ? parseDatabaseUrl(rawUrl) : { fields: {} as UrlFields, hints: [] as string[] };
   const hints = [...parsed.hints];
+  const { host, user, database } = parsed.fields;
+  const password = parsed.fields.password ?? '';
 
-  const host = own('DB_HOST') ?? parsed.fields.host;
-  const user = own('DB_USER') ?? parsed.fields.user;
-  const ownPassword = env.DB_PASS || env.DB_PASSWORD || '';
-  const password = ownPassword || parsed.fields.password || '';
-
-  if (ownPassword && parsed.fields.password && ownPassword !== parsed.fields.password) {
-    hints.push(
-      `${env.DB_PASS ? 'DB_PASS' : 'DB_PASSWORD'} and the password inside DATABASE_URL differ; ` +
-        `${env.DB_PASS ? 'DB_PASS' : 'DB_PASSWORD'} is used. Remove the stale one.`
-    );
-  }
-  if (password && password !== password.trim()) {
-    hints.push('The database password starts or ends with whitespace; remove it unless it is part of the password.');
-  }
   if (/^(["'`])[\s\S]*\1$/.test(password.trim()) && password.trim().length >= 2) {
     hints.push('The database password is wrapped in quotes; remove them unless they are part of the password.');
   }
-  const urlHost = parsed.fields.host;
-  if (host && urlHost && host !== urlHost && own('DB_HOST')) {
-    hints.push(`DB_HOST overrides the host inside DATABASE_URL (${urlHost}); DB_HOST is used.`);
-  }
-  const database = own('DB_NAME') ?? parsed.fields.database;
-  const ssl = sslMode(own('DB_SSL')) ?? parsed.fields.ssl ?? '';
 
   const missing: string[] = [];
-  if (!host) missing.push('DB_HOST');
-  if (!user) missing.push('DB_USER');
-  if (!password.trim()) missing.push('DB_PASS (or DB_PASSWORD)');
-  if (!database) missing.push('DB_NAME');
+  if (!rawUrl) {
+    missing.push('DATABASE_URL');
+  } else if (!parsed.problem) {
+    if (!host) missing.push('the host in DATABASE_URL');
+    if (!user) missing.push('the user in DATABASE_URL');
+    if (!password.trim()) missing.push('the password in DATABASE_URL');
+    if (!database) missing.push('the database name in DATABASE_URL');
+  }
 
   return {
     host: host ?? 'localhost',
-    port: clampInt(own('DB_PORT') ?? parsed.fields.port, 3306, 1, 65535),
+    port: clampInt(parsed.fields.port, 3306, 1, 65535),
     user: user ?? '',
     password,
     database: database ?? '',
-    ssl,
+    ssl: parsed.fields.ssl ?? '',
     missing,
     urlProblem: parsed.problem,
     hints,

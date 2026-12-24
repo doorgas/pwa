@@ -5,14 +5,14 @@ import { dbConnectionSettings } from './db-config';
 
 const settings = dbConnectionSettings();
 
-// Name the variables that are missing or empty, so a deployment with a mistyped
-// or unset variable can be fixed from the log alone. Values are never logged.
+// Say what is missing or unreadable, so a deployment with a mistyped or unset
+// DATABASE_URL can be fixed from the log alone. Values are never logged.
 if (settings.urlProblem) console.warn(settings.urlProblem);
 for (const hint of settings.hints) console.warn(`Database settings: ${hint}`);
 if (settings.missing.length > 0) {
   console.warn(
-    `Database environment variables not configured: ${settings.missing.join(', ')} ${settings.missing.length === 1 ? 'is' : 'are'} missing or empty. ` +
-      'Set them (or a single DATABASE_URL of the form mysql://user:password@host:3306/database) in the deployment ' +
+    `Database not configured: ${settings.missing.join(', ')} ${settings.missing.length === 1 ? 'is' : 'are'} missing or empty. ` +
+      'Set DATABASE_URL (mysql://user:password@host:3306/database) in the deployment ' +
       'environment and redeploy; the database cannot be used until then.'
   );
 }
@@ -23,9 +23,9 @@ function intFromEnv(name: string, fallback: number, min: number, max: number): n
 }
 
 /**
- * DB_SSL=true      encrypt the connection and verify the server certificate
- * DB_SSL=no-verify encrypt only (for servers with a self-signed certificate)
- * unset / other    plain connection (unchanged default)
+ * DATABASE_URL ending in ?ssl=true       encrypt and verify the server certificate
+ * DATABASE_URL ending in ?ssl=no-verify  encrypt only (for a self-signed certificate)
+ * no ssl parameter                       plain connection
  */
 function sslOptions(): mysql.PoolOptions['ssl'] {
   if (settings.ssl === 'true') return { rejectUnauthorized: true };
@@ -48,7 +48,7 @@ function createPool(): mysql.Pool {
     // MySQL 8 accounts (caching_sha2_password) log in over a plain connection by
     // fetching the server's public key. mysql2 3.27 refuses that unless told
     // otherwise, which would stop the app from connecting. Someone able to alter
-    // traffic between app and database could abuse it: set DB_SSL when they are
+    // traffic between app and database could abuse it: add ?ssl=true to DATABASE_URL when they are
     // not on the same machine or private network. With TLS this is not used.
     allowPublicKeyRetrieval: sslOptions() === undefined,
     waitForConnections: true,
