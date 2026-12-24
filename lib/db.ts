@@ -8,6 +8,7 @@ const settings = dbConnectionSettings();
 // Name the variables that are missing or empty, so a deployment with a mistyped
 // or unset variable can be fixed from the log alone. Values are never logged.
 if (settings.urlProblem) console.warn(settings.urlProblem);
+for (const hint of settings.hints) console.warn(`Database settings: ${hint}`);
 if (settings.missing.length > 0) {
   console.warn(
     `Database environment variables not configured: ${settings.missing.join(', ')} ${settings.missing.length === 1 ? 'is' : 'are'} missing or empty. ` +
