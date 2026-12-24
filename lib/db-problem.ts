@@ -1,3 +1,4 @@
+import { dbConnectionSettings } from '@/lib/db-config';
 import { LOGIN_ERRORS } from '@/lib/login-errors';
 
 /** Error codes of the whole `cause` chain, outermost first. */
@@ -9,7 +10,8 @@ function errorCodes(error: unknown, depth = 0): string[] {
 
 /** Sort a failed query into one of the reasons the login page can explain. */
 export function describeDbProblem(error: unknown): string {
-  if (!process.env.DB_HOST || !process.env.DB_USER || !process.env.DB_PASS || !process.env.DB_NAME) {
+  const settings = dbConnectionSettings();
+  if (settings.urlProblem || settings.missing.length > 0) {
     return LOGIN_ERRORS.notConfigured;
   }
   const codes = errorCodes(error);
