@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { signIn } from "next-auth/react";
 import { useRouter } from "next/navigation";
-import { LOGIN_ERRORS } from "@/lib/login-errors";
+import { loginErrorMessage } from "@/lib/login-errors";
 
 export default function LoginPage() {
   const [email, setEmail] = useState("");
@@ -28,13 +28,7 @@ export default function LoginPage() {
 
     if (res?.error) {
       // The server gives the same answer for an unknown e-mail and a wrong password.
-      if (res.error === LOGIN_ERRORS.tooManyAttempts) {
-        setErrorMsg("Too many sign-in attempts. Wait 15 minutes and try again.");
-      } else if (res.error === "CredentialsSignin") {
-        setErrorMsg("Incorrect email or password.");
-      } else {
-        setErrorMsg("Sign-in is not working right now because of a server problem, not your password. Check the server log.");
-      }
+      setErrorMsg(loginErrorMessage(res.error));
     } else if (res?.ok) {
       router.push("/");
     }
