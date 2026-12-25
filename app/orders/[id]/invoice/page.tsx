@@ -1,509 +1,919 @@
 'use client';
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import Link from 'next/link';
 import { useParams } from 'next/navigation';
-import CurrencySymbol from '../../../components/CurrencySymbol';
-import { 
-  formatWeightAuto, 
-  isWeightBasedProduct 
-} from '@/utils/weightUtils';
+import {
+  ArrowLeftIcon,
+  CheckCircle2Icon,
+  ClockIcon,
+  MapPinIcon,
+  PackageIcon,
+  PrinterIcon,
+  StoreIcon,
+  TruckIcon,
+  XCircleIcon,
+} from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { Skeleton } from '@/components/ui/skeleton';
+import CurrencySymbol from '@/app/components/CurrencySymbol';
+import { formatWeightAuto } from '@/utils/weightUtils';
+import { cn } from '@/lib/utils';
 
-export default function OrderInvoice() {
+/* ------------------------------------------------------------------ */
+/* Types                                                               */
+/* ------------------------------------------------------------------ */
+
+interface OrderAddon {
+  addonId?: string;
+  addonTitle?: string;
+  title?: string;
+  name?: string;
+  price?: number | string;
+  quantity?: number | string;
+}
+
+interface OrderItem {
+  id: string;
+  productName: string;
+  variantTitle: string | null;
+  sku: string | null;
+  quantity: number;
+  weightQuantity: string | number | null;
+  price: string | number;
+  totalPrice: string | number;
+  productImage: string | null;
+  addons: unknown;
+  groupTitle: string | null;
+}
+
+interface Order {
+  id: string;
+  orderNumber: string;
+  email: string;
+  phone: string | null;
+  status: string;
+  paymentStatus: string | null;
+  fulfillmentStatus: string | null;
+  deliveryStatus: string | null;
+  orderType: string | null;
+  subtotal: string | number;
+  taxAmount: string | number | null;
+  shippingAmount: string | number | null;
+  discountAmount: string | number | null;
+  pointsDiscountAmount: string | number | null;
+  pointsToRedeem: number | null;
+  totalAmount: string | number;
+  currency: string | null;
+  deliveryTime: string | null;
+  serviceDate: string | null;
+  serviceTime: string | null;
+  shippingMethod: string | null;
+  trackingNumber: string | null;
+  notes: string | null;
+  deliveryInstructions: string | null;
+  cancelReason: string | null;
+  createdAt: string;
+  billingFirstName: string | null;
+  billingLastName: string | null;
+  billingAddress1: string | null;
+  billingAddress2: string | null;
+  billingCity: string | null;
+  billingState: string | null;
+  billingPostalCode: string | null;
+  billingCountry: string | null;
+  shippingFirstName: string | null;
+  shippingLastName: string | null;
+  shippingAddress1: string | null;
+  shippingAddress2: string | null;
+  shippingCity: string | null;
+  shippingState: string | null;
+  shippingPostalCode: string | null;
+  shippingCountry: string | null;
+  user: { name: string | null; displayName: string | null; firstName: string | null; lastName: string | null } | null;
+  pickupLocation: { name: string; address: string; instructions: string | null } | null;
+  items: OrderItem[];
+}
+
+interface StoreIdentity {
+  name: string;
+  description: string;
+  logoUrl: string;
+}
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+const amountFormatter = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+const toNumber = (value: unknown): number => {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+};
+
+function Money({ value, className, negative = false }: { value: unknown; className?: string; negative?: boolean }) {
+  const n = Math.abs(toNumber(value));
+  return (
+    <span className={cn('inline-flex items-baseline gap-0 tabular-nums whitespace-nowrap', className)}>
+      {negative && <span>−</span>}
+      <CurrencySymbol className="text-[0.9em]" />
+      <span>{amountFormatter.format(n)}</span>
+    </span>
+  );
+}
+
+function parseAddons(raw: unknown): OrderAddon[] {
+  if (!raw) return [];
+  try {
+    const value = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (Array.isArray(value)) return value as OrderAddon[];
+    if (typeof value === 'object') return [value as OrderAddon];
+  } catch {
+    /* malformed JSON in an old order: show the item without addons */
+  }
+  return [];
+}
+
+const addonTotal = (addons: OrderAddon[]) =>
+  addons.reduce((sum, addon) => sum + toNumber(addon.price) * (toNumber(addon.quantity) || 1), 0);
+
+const formatDate = (value: string | null | undefined, withTime = false) => {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    ...(withTime ? { hour: 'numeric', minute: '2-digit' } : {}),
+  });
+};
+
+const titleCase = (value: string | null | undefined) =>
+  (value ?? '').replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+
+const joinName = (...parts: Array<string | null | undefined>) => parts.filter((p) => p && p.trim()).join(' ').trim();
+
+/** Address lines without empty gaps, ready to render one per line. */
+function addressLines(a: {
+  address1?: string | null;
+  address2?: string | null;
+  city?: string | null;
+  state?: string | null;
+  postalCode?: string | null;
+  country?: string | null;
+}) {
+  const cityLine = [joinName(a.city), joinName(a.state, a.postalCode)].filter(Boolean).join(', ');
+  return [a.address1, a.address2, cityLine, a.country].map((l) => (l ?? '').trim()).filter(Boolean);
+}
+
+type Tone = 'neutral' | 'success' | 'warning' | 'info' | 'danger';
+
+const toneFor = (status: string | null | undefined): Tone => {
+  switch ((status ?? '').toLowerCase()) {
+    case 'paid':
+    case 'completed':
+    case 'delivered':
+    case 'fulfilled':
+    case 'confirmed':
+      return 'success';
+    case 'pending':
+    case 'partially_fulfilled':
+    case 'assigned':
+      return 'warning';
+    case 'processing':
+    case 'shipped':
+    case 'out_for_delivery':
+      return 'info';
+    case 'cancelled':
+    case 'failed':
+    case 'refunded':
+      return 'danger';
+    default:
+      return 'neutral';
+  }
+};
+
+const toneClasses: Record<Tone, string> = {
+  neutral: 'bg-zinc-100 text-zinc-700 ring-zinc-200',
+  success: 'bg-emerald-50 text-emerald-700 ring-emerald-200',
+  warning: 'bg-amber-50 text-amber-800 ring-amber-200',
+  info: 'bg-sky-50 text-sky-700 ring-sky-200',
+  danger: 'bg-rose-50 text-rose-700 ring-rose-200',
+};
+
+const toneDot: Record<Tone, string> = {
+  neutral: 'bg-zinc-400',
+  success: 'bg-emerald-500',
+  warning: 'bg-amber-500',
+  info: 'bg-sky-500',
+  danger: 'bg-rose-500',
+};
+
+function StatusPill({ label, status }: { label?: string; status: string | null | undefined }) {
+  if (!status) return null;
+  const tone = toneFor(status);
+  return (
+    <span
+      className={cn(
+        'inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide ring-1 ring-inset',
+        toneClasses[tone]
+      )}
+    >
+      <span className={cn('h-1.5 w-1.5 rounded-full', toneDot[tone])} />
+      {label ? `${label} ${titleCase(status)}` : titleCase(status)}
+    </span>
+  );
+}
+
+function SectionLabel({ children }: { children: React.ReactNode }) {
+  return <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-zinc-400">{children}</p>;
+}
+
+/* ------------------------------------------------------------------ */
+/* Page                                                                */
+/* ------------------------------------------------------------------ */
+
+export default function OrderInvoicePage() {
   const params = useParams();
   const orderId = params.id as string;
-  
-  const [order, setOrder] = useState<any>(null);
-  const [addons, setAddons] = useState<any[]>([]);
+
+  const [order, setOrder] = useState<Order | null>(null);
+  const [store, setStore] = useState<StoreIdentity>({ name: '', description: '', logoUrl: '' });
+  const [addonCatalog, setAddonCatalog] = useState<Map<string, { title: string }>>(new Map());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  useEffect(() => {
-    fetchOrderData();
-    fetchAddons();
-  }, [orderId]);
-
-  const fetchOrderData = async () => {
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError('');
     try {
-      setLoading(true);
-      const orderRes = await fetch(`/api/orders/${orderId}`);
-      
-      if (!orderRes.ok) throw new Error('Order not found');
-      
-      const orderData = await orderRes.json();
-      
-      // Process items to add weight-based information
-      if (orderData.items) {
-        orderData.items = orderData.items.map((item: any) => {
-          // Determine if item is weight-based by checking if weightQuantity exists and is > 0
-          const weightQuantity = item.weightQuantity ? parseFloat(item.weightQuantity) : 0;
-          const isWeightBased = weightQuantity > 0;
+      const [orderRes, storeRes, appearanceRes, addonsRes] = await Promise.all([
+        fetch(`/api/orders/${orderId}`),
+        fetch('/api/settings/store'),
+        fetch('/api/settings/appearance'),
+        fetch('/api/addons'),
+      ]);
 
-          return {
-            ...item,
-            isWeightBased,
-            weightQuantity: weightQuantity > 0 ? weightQuantity : undefined,
-            weightUnit: item.weightUnit || undefined
-          };
-        });
+      if (orderRes.status === 404) throw new Error('This order does not exist or was removed.');
+      if (!orderRes.ok) throw new Error('The order could not be loaded. Please try again.');
+      setOrder((await orderRes.json()) as Order);
+
+      // Store identity is decoration: the invoice still renders without it.
+      const identity: StoreIdentity = { name: '', description: '', logoUrl: '' };
+      if (storeRes.ok) {
+        const data = await storeRes.json().catch(() => null);
+        identity.name = data?.settings?.store_name ?? '';
+        identity.description = data?.settings?.store_description ?? '';
       }
-      
-      setOrder(orderData);
-    } catch (err: any) {
-      setError(err.message);
+      if (appearanceRes.ok) {
+        const data = await appearanceRes.json().catch(() => null);
+        identity.logoUrl = data?.settings?.logo_url ?? '';
+      }
+      setStore(identity);
+
+      if (addonsRes.ok) {
+        const list = await addonsRes.json().catch(() => []);
+        if (Array.isArray(list)) {
+          setAddonCatalog(new Map(list.map((a: { id: string; title: string }) => [a.id, { title: a.title }])));
+        }
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Something went wrong.');
     } finally {
       setLoading(false);
     }
-  };
+  }, [orderId]);
 
-  const fetchAddons = async () => {
-    try {
-      const addonsRes = await fetch('/api/addons');
-      if (addonsRes.ok) {
-        const addonsData = await addonsRes.json();
-        setAddons(addonsData);
-      }
-    } catch (err) {
-      console.error('Failed to fetch addons:', err);
-    }
-  };
+  useEffect(() => {
+    load();
+  }, [load]);
 
-  const handlePrint = () => {
-    window.print();
-  };
+  useEffect(() => {
+    if (order) document.title = `Invoice ${order.orderNumber}`;
+  }, [order]);
 
-  // Format date and time to "Aug 5, 2025 at 5:57 PM" format
-  const formatDateTime = (dateString: string) => {
-    const date = new Date(dateString);
-    const options: Intl.DateTimeFormatOptions = {
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric',
-      hour: 'numeric',
-      minute: '2-digit',
-      hour12: true
-    };
-    return date.toLocaleDateString('en-US', options).replace(',', ' at');
-  };
+  const addonTitle = useCallback(
+    (addon: OrderAddon, index: number) =>
+      addon.addonTitle ||
+      addon.title ||
+      addon.name ||
+      (addon.addonId && addonCatalog.get(addon.addonId)?.title) ||
+      `Add-on ${index + 1}`,
+    [addonCatalog]
+  );
 
-  const formatAmount = (amount: string | number) => {
-    const numAmount = Number(amount);
-    
-    // Handle NaN, undefined, null, or invalid values
-    if (isNaN(numAmount) || amount === null || amount === undefined || typeof numAmount !== 'number') {
-      return (
-        <span className="flex items-center gap-1">
-          <CurrencySymbol />0.00
-        </span>
-      );
-    }
-    
+  const totals = useMemo(() => {
+    if (!order) return null;
+    const subtotal = toNumber(order.subtotal);
+    const discount = toNumber(order.discountAmount);
+    const points = toNumber(order.pointsDiscountAmount);
+    const tax = toNumber(order.taxAmount);
+    const shipping = toNumber(order.shippingAmount);
+    const total = toNumber(order.totalAmount);
+    return { subtotal, discount, points, tax, shipping, total };
+  }, [order]);
+
+  /* ---------------------------------------------------------------- */
+  /* Loading / error                                                   */
+  /* ---------------------------------------------------------------- */
+
+  if (loading) {
     return (
-      <span className="flex items-center gap-1">
-        <CurrencySymbol />{numAmount.toFixed(2)}
-      </span>
+      <div className="mx-auto w-full max-w-5xl">
+        <div className="mb-6 flex items-center justify-between">
+          <Skeleton className="h-9 w-40" />
+          <Skeleton className="h-9 w-32" />
+        </div>
+        <div className="rounded-2xl border bg-white p-8 shadow-sm sm:p-12">
+          <div className="flex justify-between">
+            <Skeleton className="h-12 w-48" />
+            <Skeleton className="h-12 w-40" />
+          </div>
+          <div className="mt-12 grid gap-8 sm:grid-cols-3">
+            <Skeleton className="h-28" />
+            <Skeleton className="h-28" />
+            <Skeleton className="h-28" />
+          </div>
+          <Skeleton className="mt-12 h-48" />
+          <div className="mt-8 flex justify-end">
+            <Skeleton className="h-40 w-72" />
+          </div>
+        </div>
+      </div>
     );
-  };
+  }
 
-  const parseAddons = (addonsData: any) => {
-    if (!addonsData) return [];
-    
-    try {
-      // If it's already an array, return it
-      if (Array.isArray(addonsData)) {
-        return addonsData;
-      }
-      
-      // If it's a string, try to parse it
-      if (typeof addonsData === 'string') {
-        const parsed = JSON.parse(addonsData);
-        return Array.isArray(parsed) ? parsed : [];
-      }
-      
-      // If it's an object but not an array, wrap it in an array
-      if (typeof addonsData === 'object') {
-        return [addonsData];
-      }
-      
-      return [];
-    } catch (error) {
-      console.error('Error parsing addons:', error);
-      return [];
-    }
-  };
+  if (error || !order || !totals) {
+    return (
+      <div className="mx-auto flex w-full max-w-md flex-col items-center py-24 text-center">
+        <div className="flex h-12 w-12 items-center justify-center rounded-full bg-rose-50 text-rose-600">
+          <XCircleIcon className="h-6 w-6" />
+        </div>
+        <h1 className="mt-4 text-lg font-semibold text-zinc-900">Invoice unavailable</h1>
+        <p className="mt-1 text-sm text-zinc-500">{error || 'Order not found.'}</p>
+        <div className="mt-6 flex gap-2">
+          <Button variant="outline" asChild>
+            <Link href="/orders">
+              <ArrowLeftIcon /> Back to orders
+            </Link>
+          </Button>
+          <Button onClick={load}>Try again</Button>
+        </div>
+      </div>
+    );
+  }
 
-  const getAddonTitle = (addon: any, index: number) => {
-    // First try to get the title from the stored addon data
-    if (addon.addonTitle) return addon.addonTitle;
-    if (addon.title) return addon.title;
-    if (addon.name) return addon.name;
-    
-    // If no title in stored data, try to find it in the addons table
-    if (addon.addonId && addons.length > 0) {
-      const addonFromTable = addons.find(a => a.id === addon.addonId);
-      if (addonFromTable) {
-        return addonFromTable.title;
-      }
-    }
-    
-    // Fallback to generic name
-    return `Addon ${index + 1}`;
-  };
+  /* ---------------------------------------------------------------- */
+  /* Derived display values                                            */
+  /* ---------------------------------------------------------------- */
 
-  const getAddonDescription = (addon: any) => {
-    // Try to get description from addons table
-    if (addon.addonId && addons.length > 0) {
-      const addonFromTable = addons.find(a => a.id === addon.addonId);
-      if (addonFromTable && addonFromTable.description) {
-        return addonFromTable.description;
-      }
-    }
-    return null;
-  };
+  const isPaid = (order.paymentStatus ?? '').toLowerCase() === 'paid';
+  const isCancelled = (order.status ?? '').toLowerCase() === 'cancelled';
+  const isRefunded = (order.paymentStatus ?? '').toLowerCase() === 'refunded';
+  const isPickup = (order.orderType ?? '').toLowerCase() === 'pickup';
 
-  const getAddonImage = (addon: any) => {
-    // Try to get image from addons table
-    if (addon.addonId && addons.length > 0) {
-      const addonFromTable = addons.find(a => a.id === addon.addonId);
-      if (addonFromTable && addonFromTable.image) {
-        return addonFromTable.image;
-      }
-    }
-    return null;
-  };
+  const customerName =
+    joinName(order.billingFirstName, order.billingLastName) ||
+    joinName(order.user?.firstName, order.user?.lastName) ||
+    order.user?.displayName ||
+    order.user?.name ||
+    order.email;
 
-  if (loading) return <div className="p-8">Loading invoice...</div>;
-  if (error) return <div className="p-8 text-red-600">Error: {error}</div>;
-  if (!order) return <div className="p-8">Order not found</div>;
+  const billing = addressLines({
+    address1: order.billingAddress1,
+    address2: order.billingAddress2,
+    city: order.billingCity,
+    state: order.billingState,
+    postalCode: order.billingPostalCode,
+    country: order.billingCountry,
+  });
+  const shipping = addressLines({
+    address1: order.shippingAddress1,
+    address2: order.shippingAddress2,
+    city: order.shippingCity,
+    state: order.shippingState,
+    postalCode: order.shippingPostalCode,
+    country: order.shippingCountry,
+  });
+  const recipientName = joinName(order.shippingFirstName, order.shippingLastName);
 
-  const orderItems = order.items || [];
+  const scheduled = order.serviceDate
+    ? `${formatDate(order.serviceDate)}${order.serviceTime ? ` at ${order.serviceTime}` : ''}`
+    : order.deliveryTime || '';
+
+  const storeName = store.name || 'Admin Panel';
+  const storeInitial = storeName.trim().charAt(0).toUpperCase() || 'S';
+  const items = order.items ?? [];
 
   return (
     <>
-      {/* Print styles */}
       <style jsx global>{`
+        @page {
+          size: A4;
+          margin: 12mm;
+        }
         @media print {
+          html,
+          body {
+            background: #fff !important;
+          }
           body * {
             visibility: hidden;
           }
-          .invoice-container, .invoice-container * {
+          .invoice-sheet,
+          .invoice-sheet * {
             visibility: visible;
           }
-          .invoice-container {
+          .invoice-sheet {
             position: absolute;
-            left: 0;
-            top: 0;
+            inset: 0 auto auto 0;
             width: 100%;
+            margin: 0;
+            border: 0 !important;
+            border-radius: 0 !important;
+            box-shadow: none !important;
+            padding: 0 !important;
           }
           .print-hidden {
             display: none !important;
           }
-          .page-break {
-            page-break-before: always;
+          .invoice-row {
+            break-inside: avoid;
+          }
+          .invoice-table thead {
+            display: table-header-group;
+          }
+          .invoice-totals-box {
+            break-inside: avoid;
+          }
+          a {
+            text-decoration: none !important;
+            color: inherit !important;
           }
         }
       `}</style>
 
-      <div className="min-h-screen bg-gray-50 py-8">
-        <div className="max-w-4xl mx-auto">
-          {/* Print Button */}
-          <div className="mb-6 print-hidden">
-            <button
-              onClick={handlePrint}
-              className="px-6 py-2 bg-blue-500 text-white rounded hover:bg-blue-600"
-            >
-              🖨️ Print Invoice
-            </button>
+      <div className="mx-auto w-full max-w-5xl">
+        {/* Toolbar */}
+        <div className="print-hidden mb-6 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <Button variant="ghost" size="sm" asChild className="-ml-2 text-zinc-600">
+              <Link href={`/orders/edit/${order.id}`}>
+                <ArrowLeftIcon /> Back to order
+              </Link>
+            </Button>
           </div>
+          <div className="flex items-center gap-2">
+            <Button variant="outline" size="sm" asChild>
+              <Link href="/orders">All orders</Link>
+            </Button>
+            <Button size="sm" onClick={() => window.print()}>
+              <PrinterIcon /> Print or save PDF
+            </Button>
+          </div>
+        </div>
 
-          {/* Invoice */}
-          <div className="invoice-container bg-white shadow-lg">
+        {/* Sheet */}
+        <article className="invoice-sheet relative overflow-hidden rounded-2xl border border-zinc-200 bg-white text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,0.04),0_12px_40px_-12px_rgba(0,0,0,0.12)]">
+          <div className="h-1.5 w-full bg-zinc-900 print:h-1" />
+
+          <div className="px-6 py-8 sm:px-10 sm:py-10 lg:px-14 lg:py-12 print:px-0 print:py-4">
             {/* Header */}
-            <div className="border-b-2 border-gray-200 p-8">
-              <div className="flex justify-between items-start">
-                <div>
-                  <h1 className="text-3xl font-bold text-gray-800">INVOICE</h1>
-                  <p className="text-gray-600 mt-2">Invoice #{order.orderNumber}</p>
-                </div>
-                <div className="text-right">
-                 
+            <header className="flex flex-col gap-8 sm:flex-row sm:items-start sm:justify-between print:flex-row">
+              <div className="flex items-center gap-4">
+                {store.logoUrl ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    src={store.logoUrl}
+                    alt={storeName}
+                    className="h-14 w-14 shrink-0 rounded-xl object-contain ring-1 ring-zinc-200 print:h-12 print:w-12"
+                  />
+                ) : (
+                  <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl bg-zinc-900 text-xl font-semibold text-white print:h-12 print:w-12">
+                    {storeInitial}
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <p className="text-lg font-semibold leading-tight tracking-tight">{storeName}</p>
+                  {store.description && (
+                    <p className="mt-0.5 line-clamp-2 max-w-xs text-sm text-zinc-500">{store.description}</p>
+                  )}
                 </div>
               </div>
-            </div>
 
-            {/* Invoice Details */}
-            <div className="p-8 border-b border-gray-200">
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
-                {/* Bill To */}
-                <div>
-                  <h3 className="text-lg font-semibold text-gray-800 mb-3">Bill To:</h3>
-                  <div className="text-gray-600">
-                    <p className="font-medium">{order.billingFirstName} {order.billingLastName}</p>
-                    <p>{order.email}</p>
-                    {order.phone && <p>{order.phone}</p>}
-                    <div className="mt-2">
-                      {order.billingAddress1 && <p>{order.billingAddress1}</p>}
-                      {order.billingAddress2 && <p>{order.billingAddress2}</p>}
-                      <p>
-                        {order.billingCity && `${order.billingCity}, `}
-                        {order.billingState && `${order.billingState} `}
-                        {order.billingPostalCode}
-                      </p>
-                      {order.billingCountry && <p>{order.billingCountry}</p>}
-                    </div>
-                  </div>
+              <div className="sm:text-right print:text-right">
+                <p className="text-[11px] font-semibold uppercase tracking-[0.22em] text-zinc-400">Invoice</p>
+                <p className="mt-1 whitespace-nowrap font-mono text-2xl font-semibold tracking-tight sm:text-[28px]">
+                  #{order.orderNumber}
+                </p>
+                <p className="mt-1 text-sm text-zinc-500">Issued {formatDate(order.createdAt, true)}</p>
+                <div className="mt-3 flex flex-wrap gap-1.5 sm:justify-end print:justify-end">
+                  <StatusPill status={order.status} />
+                  <StatusPill status={order.paymentStatus} label="Payment" />
                 </div>
+              </div>
+            </header>
 
-                {/* Ship To */}
+            {/* Cancelled banner */}
+            {isCancelled && (
+              <div className="mt-8 flex items-start gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
+                <XCircleIcon className="mt-0.5 h-4 w-4 shrink-0" />
                 <div>
-                  <h3 className="text-lg font-semibold text-gray-800 mb-3">Delivered To:</h3>
-                  <div className="text-gray-600">
-                    <p className="font-medium">{order.shippingFirstName} {order.shippingLastName}</p>
-                    <div className="mt-2">
-                      {order.shippingAddress1 && <p>{order.shippingAddress1}</p>}
-                      {order.shippingAddress2 && <p>{order.shippingAddress2}</p>}
-                      <p>
-                        {order.shippingCity && `${order.shippingCity}, `}
-                        {order.shippingState && `${order.shippingState} `}
-                        {order.shippingPostalCode}
-                      </p>
-                      {order.shippingCountry && <p>{order.shippingCountry}</p>}
-                    </div>
-                  </div>
+                  <p className="font-medium">This order was cancelled.</p>
+                  {order.cancelReason && <p className="mt-0.5 text-rose-700/90">{order.cancelReason}</p>}
                 </div>
+              </div>
+            )}
 
-                {/* Invoice Info */}
-                <div>
-                  <h3 className="text-lg font-semibold text-gray-800 mb-3">Invoice Information:</h3>
-                  <div className="text-gray-600 space-y-1">
-                    <div className="flex justify-between">
-                      <span>Invoice Date:</span>
-                      <span>{formatDateTime(order.createdAt)}</span>
+            {/* Parties */}
+            <section className="mt-10 grid gap-8 border-t border-zinc-200 pt-8 sm:grid-cols-2 lg:grid-cols-3 print:mt-5 print:grid-cols-[1fr_1fr_1.15fr] print:gap-6 print:pt-5">
+              <div>
+                <SectionLabel>Billed to</SectionLabel>
+                <p className="mt-3 text-sm font-semibold">{customerName}</p>
+                <div className="mt-1 space-y-0.5 text-sm text-zinc-600">
+                  {billing.map((line) => (
+                    <p key={line}>{line}</p>
+                  ))}
+                </div>
+                <div className="mt-3 space-y-0.5 text-sm text-zinc-500">
+                  <p className="break-all">{order.email}</p>
+                  {order.phone && <p>{order.phone}</p>}
+                </div>
+              </div>
+
+              <div>
+                <SectionLabel>{isPickup ? 'Pickup at' : 'Deliver to'}</SectionLabel>
+                {isPickup ? (
+                  order.pickupLocation ? (
+                    <>
+                      <p className="mt-3 flex items-center gap-1.5 text-sm font-semibold">
+                        <StoreIcon className="h-3.5 w-3.5 text-zinc-400" />
+                        {order.pickupLocation.name}
+                      </p>
+                      <p className="mt-1 whitespace-pre-line text-sm text-zinc-600">{order.pickupLocation.address}</p>
+                      {order.pickupLocation.instructions && (
+                        <p className="mt-2 text-xs text-zinc-500">{order.pickupLocation.instructions}</p>
+                      )}
+                    </>
+                  ) : (
+                    <p className="mt-3 text-sm text-zinc-500">Pickup location to be confirmed</p>
+                  )
+                ) : (
+                  <>
+                    <p className="mt-3 text-sm font-semibold">{recipientName || customerName}</p>
+                    <div className="mt-1 space-y-0.5 text-sm text-zinc-600">
+                      {(shipping.length ? shipping : billing).map((line) => (
+                        <p key={line}>{line}</p>
+                      ))}
+                      {!shipping.length && !billing.length && <p className="text-zinc-400">No address on file</p>}
                     </div>
-                    <div className="flex justify-between">
-                      <span>Order Status:</span>
-                      <span className="capitalize">{order.status}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Payment Status:</span>
-                      <span className="capitalize">{order.paymentStatus}</span>
-                    </div>
-                    {order.trackingNumber && (
-                      <div className="flex justify-between">
-                        <span>Tracking:</span>
-                        <span className="font-mono text-sm">{order.trackingNumber}</span>
-                      </div>
+                    {order.deliveryInstructions && (
+                      <p className="mt-2 text-xs text-zinc-500">
+                        <span className="font-medium text-zinc-600">Instructions: </span>
+                        {order.deliveryInstructions}
+                      </p>
                     )}
-                  </div>
-                </div>
+                  </>
+                )}
               </div>
-            </div>
 
-            {/* Order Items */}
-            <div className="p-8">
-              <h3 className="text-lg font-semibold text-gray-800 mb-4">Order Items:</h3>
-              <div className="overflow-x-auto">
-                <table className="w-full">
+              <div className="sm:col-span-2 lg:col-span-1 print:col-span-1">
+                <SectionLabel>Order details</SectionLabel>
+                <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-6 gap-y-1.5 text-sm">
+                  <dt className="text-zinc-500">Order date</dt>
+                  <dd className="text-right font-medium sm:text-left lg:text-right print:text-right">{formatDate(order.createdAt)}</dd>
+
+                  <dt className="text-zinc-500">Type</dt>
+                  <dd className="flex items-center justify-end gap-1.5 font-medium sm:justify-start lg:justify-end print:justify-end">
+                    {isPickup ? (
+                      <StoreIcon className="h-3.5 w-3.5 text-zinc-400" />
+                    ) : (
+                      <TruckIcon className="h-3.5 w-3.5 text-zinc-400" />
+                    )}
+                    {titleCase(order.orderType) || 'Delivery'}
+                  </dd>
+
+                  {scheduled && (
+                    <>
+                      <dt className="text-zinc-500">Scheduled</dt>
+                      <dd className="text-right font-medium sm:text-left lg:text-right print:text-right">{scheduled}</dd>
+                    </>
+                  )}
+
+                  {!isPickup && order.deliveryStatus && (
+                    <>
+                      <dt className="text-zinc-500">Delivery</dt>
+                      <dd className="text-right font-medium sm:text-left lg:text-right print:text-right">{titleCase(order.deliveryStatus)}</dd>
+                    </>
+                  )}
+
+                  {order.shippingMethod && (
+                    <>
+                      <dt className="text-zinc-500">Method</dt>
+                      <dd className="text-right font-medium sm:text-left lg:text-right print:text-right">{order.shippingMethod}</dd>
+                    </>
+                  )}
+
+                  {order.trackingNumber && (
+                    <>
+                      <dt className="text-zinc-500">Tracking</dt>
+                      <dd className="break-all text-right font-mono text-[13px] font-medium sm:text-left lg:text-right print:text-right">
+                        {order.trackingNumber}
+                      </dd>
+                    </>
+                  )}
+
+                  {order.currency && (
+                    <>
+                      <dt className="text-zinc-500">Currency</dt>
+                      <dd className="text-right font-medium sm:text-left lg:text-right print:text-right">{order.currency}</dd>
+                    </>
+                  )}
+                </dl>
+              </div>
+            </section>
+
+            {/* Items */}
+            <section className="mt-10 print:mt-6">
+              {/* Phones: one card per line, no horizontal scrolling */}
+              <ul className="divide-y divide-zinc-100 border-t border-zinc-900/80 sm:hidden print:hidden">
+                {items.length === 0 && (
+                  <li className="py-12 text-center text-sm text-zinc-500">No items on this order</li>
+                )}
+                {items.map((item, index) => {
+                  const addons = parseAddons(item.addons);
+                  const grams = toNumber(item.weightQuantity);
+                  const byWeight = grams > 0;
+                  const qtyLabel = byWeight ? formatWeightAuto(grams).formattedString : `${item.quantity} ×`;
+                  return (
+                    <li key={item.id ?? index} className="py-4">
+                      <div className="flex gap-3">
+                        {item.productImage ? (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img src={item.productImage} alt="" className="h-11 w-11 shrink-0 rounded-lg object-cover ring-1 ring-zinc-200" />
+                        ) : (
+                          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-zinc-100 text-zinc-400 ring-1 ring-zinc-200">
+                            <PackageIcon className="h-4 w-4" />
+                          </div>
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-start justify-between gap-3">
+                            <p className="font-medium leading-snug text-zinc-900">{item.productName}</p>
+                            <Money value={item.totalPrice} className="shrink-0 font-medium" />
+                          </div>
+                          {(item.variantTitle || item.groupTitle) && (
+                            <p className="mt-0.5 text-xs text-zinc-500">{[item.variantTitle, item.groupTitle].filter(Boolean).join(' · ')}</p>
+                          )}
+                          <p className="mt-1 text-xs text-zinc-500">
+                            <span className="tabular-nums">{qtyLabel}</span> <Money value={item.price} />
+                            {byWeight && <span> per {qtyLabel}</span>}
+                            {item.sku && <span className="whitespace-nowrap font-mono text-zinc-400"> · {item.sku}</span>}
+                          </p>
+                          {addons.length > 0 && (
+                            <ul className="mt-2 space-y-0.5 border-l-2 border-zinc-200 pl-3 text-xs text-zinc-600">
+                              {addons.map((addon, i) => {
+                                const qty = toNumber(addon.quantity) || 1;
+                                return (
+                                  <li key={i} className="flex items-baseline justify-between gap-4">
+                                    <span className="truncate">
+                                      {addonTitle(addon, i)}
+                                      {qty > 1 && <span className="text-zinc-400"> × {qty}</span>}
+                                    </span>
+                                    <Money value={toNumber(addon.price) * qty} className="shrink-0 text-zinc-500" />
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          )}
+                        </div>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+
+              <div className="hidden sm:block print:block">
+                <table className="invoice-table w-full border-collapse text-sm">
                   <thead>
-                    <tr className="border-b-2 border-gray-200">
-                      <th className="text-left py-3 px-2">Item</th>
-                      <th className="text-left py-3 px-2">SKU</th>
-                      <th className="text-center py-3 px-2">Qty/Weight</th>
-                      <th className="text-center py-3 px-2">Unit Price</th>
-                      <th className="text-center py-3 px-2">Total</th>
+                    <tr className="border-b border-zinc-900 text-[11px] font-semibold uppercase tracking-[0.14em] text-zinc-500">
+                      <th scope="col" className="pb-3 pr-4 text-left font-semibold">
+                        Item
+                      </th>
+                      <th scope="col" className="hidden pb-3 pr-4 text-left font-semibold md:table-cell">
+                        SKU
+                      </th>
+                      <th scope="col" className="pb-3 pr-4 text-right font-semibold">
+                        Qty
+                      </th>
+                      <th scope="col" className="pb-3 pr-4 text-right font-semibold">
+                        Unit price
+                      </th>
+                      <th scope="col" className="pb-3 text-right font-semibold">
+                        Amount
+                      </th>
                     </tr>
                   </thead>
-                  <tbody>
-                    {orderItems.length > 0 ? (
-                      orderItems.map((item: any, index: number) => (
-                        <React.Fragment key={index}>
-                          <tr className="border-b border-gray-100">
-                            <td className="py-3 px-2">
-                              <div>
-                                <div className="font-medium">{item.productName}</div>
-                                {item.variantTitle && (
-                                  <div className="text-sm text-gray-500">{item.variantTitle}</div>
-                                )}
-                                {item.isWeightBased && item.weightQuantity && (
-                                  <div className="text-sm text-blue-600">
-                                    ⚖️ Weight: {formatWeightAuto(item.weightQuantity).formattedString}
-                                  </div>
-                                )}
-                                {(() => {
-                                  const parsedAddons = parseAddons(item.addons);
-                                  return parsedAddons.length > 0 && (
-                                    <div className="text-xs text-blue-600 mt-1">
-                                      🧩 {parsedAddons.length} addon(s) included
-                                    </div>
-                                  );
-                                })()}
-                              </div>
-                            </td>
-                            <td className="py-3 px-2 text-gray-600 font-mono text-sm">
-                              {item.sku || 'N/A'}
-                            </td>
-                            <td className="py-3 px-2 text-center">
-                              {item.isWeightBased && item.weightQuantity ? (
-                                <div className="text-sm">
-                                  <div>{formatWeightAuto(item.weightQuantity).formattedString}</div>
-                                  <div className="text-xs text-gray-500">(Weight)</div>
-                                </div>
-                              ) : (
-                                item.quantity
-                              )}
-                            </td>
-                            <td className="py-3 px-2 text-right">
-                              {(() => {
-                                const parsedAddons = parseAddons(item.addons);
-                                if (parsedAddons.length > 0) {
-                                  return (
-                                    <div>
-                                      <div className="text-sm">Base: {formatAmount(item.price)}</div>
-                                      <div className="text-xs text-gray-500">
-                                        +Addons: {formatAmount(parsedAddons.reduce((sum: number, addon: any) => sum + ((Number(addon.price) || 0) * (Number(addon.quantity) || 1)), 0))}
-                                      </div>
-                                    </div>
-                                  );
-                                } else if (item.isWeightBased && item.weightQuantity) {
-                                  return (
-                                    <div className="text-sm">
-                                      {formatAmount(item.price)}
-                                      <div className="text-xs text-gray-500">
-                                        (for {formatWeightAuto(item.weightQuantity).formattedString})
-                                      </div>
-                                    </div>
-                                  );
-                                } else {
-                                  return formatAmount(item.price);
-                                }
-                              })()}
-                            </td>
-                            <td className="py-3 px-2 text-right font-medium">
-                              {formatAmount(item.totalPrice)}
-                            </td>
-                          </tr>
-                          {/* Addon details row */}
-                          {(() => {
-                            const parsedAddons = parseAddons(item.addons);
-                            return parsedAddons.length > 0 && (
-                              <tr className="border-b border-gray-50 bg-gray-25">
-                                <td colSpan={5} className="py-3 px-2 pl-8">
-                                  <div className="text-xs text-gray-600">
-                                    <div className="font-medium mb-2 text-gray-700">🧩 Addons:</div>
-                                    <div className="space-y-2">
-                                      {parsedAddons.map((addon: any, addonIndex: number) => {
-                                      // Ensure addon has required properties
-                                      const safeAddon = {
-                                        addonId: addon.addonId || '',
-                                        addonTitle: addon.addonTitle || addon.title || addon.name || `Addon ${addonIndex + 1}`,
-                                        price: Number(addon.price) || 0,
-                                        quantity: Number(addon.quantity) || 1
-                                      };
-                                      
-                                      const addonDescription = getAddonDescription(addon);
-                                      const addonImage = getAddonImage(addon);
-                                      return (
-                                        <div key={addonIndex} className="flex items-start justify-between">
-                                          <div className="flex items-start gap-2 flex-1">
-                                            {addonImage && (
-                                              <img 
-                                                src={addonImage} 
-                                                alt={safeAddon.addonTitle}
-                                                className="w-6 h-6 object-cover rounded"
-                                              />
-                                            )}
-                                            <div className="flex-1">
-                                              <div className="font-medium text-gray-700">
-                                                • {safeAddon.addonTitle} (x{safeAddon.quantity})
-                                              </div>
-                                              {addonDescription && (
-                                                <div className="text-xs text-gray-500 mt-1">
-                                                  {addonDescription}
-                                                </div>
-                                              )}
-                                            </div>
-                                          </div>
-                                          <div className="text-right ml-4">
-                                            <div className="font-medium text-gray-700">
-                                              {formatAmount(safeAddon.price)} each
-                                            </div>
-                                            <div className="text-xs text-gray-500">
-                                              Total: {formatAmount(safeAddon.price * safeAddon.quantity)}
-                                            </div>
-                                          </div>
-                                        </div>
-                                      );
-                                    })}
-                                        <div className="flex justify-between text-sm font-medium text-gray-700 border-t pt-2 mt-2">
-                                          <span>Addons subtotal per product:</span>
-                                          <span>{formatAmount(parsedAddons.reduce((sum: number, addon: any) => sum + ((Number(addon.price) || 0) * (Number(addon.quantity) || 1)), 0))}</span>
-                                        </div>
-                                      </div>
-                                    </div>
-                                  </td>
-                                </tr>
-                              );
-                            })()}
-                        </React.Fragment>
-                      ))
-                    ) : (
+                  <tbody className="divide-y divide-zinc-100">
+                    {items.length === 0 && (
                       <tr>
-                        <td colSpan={5} className="py-8 text-center text-gray-500">
-                          No items found for this order
+                        <td colSpan={5} className="py-12 text-center text-sm text-zinc-500">
+                          <PackageIcon className="mx-auto mb-2 h-5 w-5 text-zinc-300" />
+                          No items on this order
                         </td>
                       </tr>
                     )}
+                    {items.map((item, index) => {
+                      const addons = parseAddons(item.addons);
+                      const extras = addonTotal(addons);
+                      const grams = toNumber(item.weightQuantity);
+                      const byWeight = grams > 0;
+                      const weightLabel = byWeight ? formatWeightAuto(grams).formattedString : '';
+                      return (
+                        <tr key={item.id ?? index} className="invoice-row align-top">
+                          <td className="py-4 pr-4 print:py-3">
+                            <div className="flex gap-3">
+                              {item.productImage ? (
+                                // eslint-disable-next-line @next/next/no-img-element
+                                <img
+                                  src={item.productImage}
+                                  alt=""
+                                  className="h-11 w-11 shrink-0 rounded-lg object-cover ring-1 ring-zinc-200"
+                                />
+                              ) : (
+                                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-zinc-100 text-zinc-400 ring-1 ring-zinc-200">
+                                  <PackageIcon className="h-4 w-4" />
+                                </div>
+                              )}
+                              <div className="min-w-0">
+                                <p className="font-medium leading-snug text-zinc-900">{item.productName}</p>
+                                {(item.variantTitle || item.groupTitle) && (
+                                  <p className="mt-0.5 text-xs text-zinc-500">
+                                    {[item.variantTitle, item.groupTitle].filter(Boolean).join(' · ')}
+                                  </p>
+                                )}
+                                {item.sku && <p className="mt-0.5 font-mono text-[11px] text-zinc-400 md:hidden">{item.sku}</p>}
+                                {addons.length > 0 && (
+                                  <ul className="mt-2 space-y-0.5 border-l-2 border-zinc-200 pl-3 text-xs text-zinc-600">
+                                    {addons.map((addon, i) => {
+                                      const qty = toNumber(addon.quantity) || 1;
+                                      return (
+                                        <li key={i} className="flex items-baseline justify-between gap-4">
+                                          <span className="truncate">
+                                            {addonTitle(addon, i)}
+                                            {qty > 1 && <span className="text-zinc-400"> × {qty}</span>}
+                                          </span>
+                                          <Money value={toNumber(addon.price) * qty} className="shrink-0 text-zinc-500" />
+                                        </li>
+                                      );
+                                    })}
+                                  </ul>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                          <td className="hidden whitespace-nowrap py-4 pr-4 font-mono text-xs text-zinc-500 md:table-cell print:py-3">{item.sku || '—'}</td>
+                          <td className="py-4 pr-4 text-right tabular-nums print:py-3">
+                            {byWeight ? (
+                              <span className="whitespace-nowrap">{weightLabel}</span>
+                            ) : (
+                              <span>{item.quantity}</span>
+                            )}
+                          </td>
+                          <td className="py-4 pr-4 text-right text-zinc-700 print:py-3">
+                            <Money value={item.price} />
+                            {byWeight && <p className="mt-0.5 text-[11px] text-zinc-400">per {weightLabel}</p>}
+                            {extras > 0 && (
+                              <p className="mt-0.5 whitespace-nowrap text-[11px] text-zinc-400">
+                                + <Money value={extras} /> add-ons
+                              </p>
+                            )}
+                          </td>
+                          <td className="py-4 text-right font-medium text-zinc-900 print:py-3">
+                            <Money value={item.totalPrice} />
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
-            </div>
+            </section>
 
             {/* Totals */}
-            <div className="p-8 bg-gray-50">
-              <div className="max-w-md ml-auto">
-                <div className="space-y-2">
-                  <div className="flex justify-between py-2">
-                    <span>Subtotal:</span>
-                    <span>{formatAmount(order.subtotal)}</span>
+            <section className="invoice-totals mt-8 flex flex-col-reverse gap-8 border-t border-zinc-200 pt-8 lg:flex-row lg:items-start lg:justify-between print:mt-5 print:flex-row print:gap-10 print:pt-5">
+              <div className="max-w-md flex-1 space-y-5 text-sm print:space-y-3">
+                {order.notes && (
+                  <div>
+                    <SectionLabel>Notes</SectionLabel>
+                    <p className="mt-2 whitespace-pre-line text-zinc-600">{order.notes}</p>
                   </div>
-                  
-                  {parseFloat(order.taxAmount) > 0 && (
-                    <div className="flex justify-between py-2">
-                      <span>Tax:</span>
-                      <span>{formatAmount(order.taxAmount)}</span>
-                    </div>
-                  )}
-                  
-                  {parseFloat(order.shippingAmount) > 0 && (
-                    <div className="flex justify-between py-2">
-                      <span>
-                        {order.orderType === 'shipping' ? 'Shipping:' : 
-                         order.orderType === 'delivery' ? 'Delivery:' : 
-                         'Shipping:'}
-                      </span>
-                      <span>{formatAmount(order.shippingAmount)}</span>
-                    </div>
-                  )}
-                  
-                  {parseFloat(order.discountAmount) > 0 && (
-                    <div className="flex justify-between py-2 text-green-600">
-                      <span>Discount:</span>
-                      <span>-{formatAmount(order.discountAmount)}</span>
-                    </div>
-                  )}
-                  
-                  <div className="border-t-2 border-gray-300 pt-2">
-                    <div className="flex justify-between py-2 text-xl font-bold">
-                      <span>Total:</span>
-                      <span>{formatAmount(order.totalAmount)}</span>
-                    </div>
+                )}
+                {order.pointsToRedeem ? (
+                  <div>
+                    <SectionLabel>Loyalty</SectionLabel>
+                    <p className="mt-2 text-zinc-600">
+                      {order.pointsToRedeem.toLocaleString('en-US')} points redeemed on this order.
+                    </p>
                   </div>
+                ) : null}
+                <div>
+                  <SectionLabel>Thank you</SectionLabel>
+                  <p className="mt-2 text-zinc-600">
+                    Thank you for your order. Questions about this invoice? Reply to the confirmation e-mail and quote
+                    order <span className="font-mono text-zinc-800">#{order.orderNumber}</span>.
+                  </p>
                 </div>
               </div>
-            </div>
 
-            
+              <div className="invoice-totals-box w-full lg:w-80 print:w-72">
+                <dl className="space-y-2.5 text-sm print:space-y-1.5">
+                  <div className="flex items-baseline justify-between">
+                    <dt className="text-zinc-500">Subtotal</dt>
+                    <dd className="font-medium">
+                      <Money value={totals.subtotal} />
+                    </dd>
+                  </div>
+                  {totals.discount > 0 && (
+                    <div className="flex items-baseline justify-between">
+                      <dt className="text-zinc-500">Discount</dt>
+                      <dd className="font-medium text-emerald-700">
+                        <Money value={totals.discount} negative />
+                      </dd>
+                    </div>
+                  )}
+                  {totals.points > 0 && (
+                    <div className="flex items-baseline justify-between">
+                      <dt className="text-zinc-500">Points discount</dt>
+                      <dd className="font-medium text-emerald-700">
+                        <Money value={totals.points} negative />
+                      </dd>
+                    </div>
+                  )}
+                  {totals.tax > 0 && (
+                    <div className="flex items-baseline justify-between">
+                      <dt className="text-zinc-500">Tax</dt>
+                      <dd className="font-medium">
+                        <Money value={totals.tax} />
+                      </dd>
+                    </div>
+                  )}
+                  {totals.shipping > 0 && (
+                    <div className="flex items-baseline justify-between">
+                      <dt className="text-zinc-500">{isPickup ? 'Service fee' : order.orderType === 'shipping' ? 'Shipping' : 'Delivery'}</dt>
+                      <dd className="font-medium">
+                        <Money value={totals.shipping} />
+                      </dd>
+                    </div>
+                  )}
+                </dl>
+
+                <div className="mt-4 rounded-xl bg-zinc-900 px-5 py-4 text-white print:mt-3 print:py-3">
+                  <div className="flex items-baseline justify-between">
+                    <span className="text-xs font-semibold uppercase tracking-[0.14em] text-zinc-400">Total</span>
+                    <Money value={totals.total} className="text-2xl font-semibold tracking-tight" />
+                  </div>
+                </div>
+
+                <div
+                  className={cn(
+                    'mt-3 flex items-center justify-between rounded-xl px-4 py-3 text-sm ring-1 ring-inset print:mt-2 print:py-2',
+                    isPaid
+                      ? 'bg-emerald-50 text-emerald-800 ring-emerald-200'
+                      : isRefunded
+                        ? 'bg-zinc-50 text-zinc-700 ring-zinc-200'
+                        : 'bg-amber-50 text-amber-900 ring-amber-200'
+                  )}
+                >
+                  <span className="flex items-center gap-2 font-medium">
+                    {isPaid ? (
+                      <CheckCircle2Icon className="h-4 w-4" />
+                    ) : isRefunded ? (
+                      <XCircleIcon className="h-4 w-4" />
+                    ) : (
+                      <ClockIcon className="h-4 w-4" />
+                    )}
+                    {isPaid ? 'Paid in full' : isRefunded ? 'Refunded' : 'Balance due'}
+                  </span>
+                  <Money value={isRefunded ? 0 : totals.total} className="font-semibold" />
+                </div>
+              </div>
+            </section>
           </div>
-        </div>
+
+          {/* Footer */}
+          <footer className="flex flex-col gap-1 border-t border-zinc-100 bg-zinc-50/60 px-6 py-4 text-[11px] text-zinc-400 sm:flex-row sm:items-center sm:justify-between sm:px-10 lg:px-14 print:hidden">
+            <span className="flex items-center gap-1.5">
+              <MapPinIcon className="h-3 w-3" />
+              {storeName}
+              {isPickup && order.pickupLocation ? ` · ${order.pickupLocation.name}` : ''}
+            </span>
+            <span className="font-mono">
+              Invoice #{order.orderNumber} · {formatDate(order.createdAt)}
+            </span>
+          </footer>
+        </article>
       </div>
     </>
   );
-} 
+}
